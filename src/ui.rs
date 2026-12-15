@@ -107,7 +107,7 @@ impl SweepApp {
     fn reload_apps(&mut self, ctx: &egui::Context) {
         self.apps_loading = true;
         self.spawn(ctx, |env, tx| {
-            let _ = tx.send(Msg::Apps(scan_apps(&env, false)));
+            let _ = tx.send(Msg::Apps(scan_apps(&env, true)));
         });
     }
 
@@ -345,7 +345,16 @@ impl SweepApp {
         let p = theme::palette(ui);
         let app = self.selected_app();
 
-        if let Some(app) = &app {
+        if app.as_ref().is_some_and(|a| a.system) {
+            egui::Panel::bottom("actions")
+                .frame(egui::Frame::new().fill(p.sidebar).inner_margin(Margin::symmetric(24, 16)).stroke(Stroke::new(1.0, p.border)))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        theme::icon_tile(ui, 24.0, Icon::Info, p.weak);
+                        ui.label(RichText::new("This app is part of macOS and is protected by the system, so it can't be removed. Its files are shown for reference.").color(p.weak));
+                    });
+                });
+        } else if let Some(app) = &app {
             if !self.rows_loading {
                 let sel: Vec<(PathBuf, u64)> = self.rows.iter().filter(|r| self.checked.contains(&r.path)).map(|r| (r.path.clone(), r.size)).collect();
                 let total = self.rows.len();

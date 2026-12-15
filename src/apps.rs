@@ -110,17 +110,19 @@ pub fn read_app(path: &Path, system: bool) -> Option<AppInfo> {
     })
 }
 
-fn walk(dir: &Path, depth: u32, system: bool, out: &mut Vec<AppInfo>) {
+fn walk(dir: &Path, depth: u32, system: bool, sys_root: &Path, out: &mut Vec<AppInfo>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = e.path();
         if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("app")) {
-            if let Some(app) = read_app(&p, system) {
+            // `/Applications/Safari.app` is a link into the sealed system volume on recent macOS.
+            let in_system = fs::canonicalize(&p).is_ok_and(|c| c.starts_with(sys_root));
+            if let Some(app) = read_app(&p, system || in_system) {
                 out.push(app);
             }
         } else if depth > 0 && fs::symlink_metadata(&p).map(|m| m.is_dir()).unwrap_or(false) {
             // Vendor folders like /Applications/Utilities or /Applications/Adobe Foo/Foo.app
-            walk(&p, depth - 1, system, out);
+            walk(&p, depth - 1, system, sys_root, out);
         }
     }
 }
@@ -129,14 +131,19 @@ fn walk(dir: &Path, depth: u32, system: bool, out: &mut Vec<AppInfo>) {
 /// (needed to tell "belongs to a system app" apart from "belongs to a removed app").
 pub fn scan_apps(env: &Env, include_system: bool) -> Vec<AppInfo> {
     let mut out = Vec::new();
+    let sys_root = fs::canonicalize(env.root.join("System")).unwrap_or_else(|_| env.root.join("System"));
     for (root, system) in env.app_roots() {
         if system && !include_system {
             continue;
         }
-        walk(&root, if system { 1 } else { 2 }, system, &mut out);
+        walk(&root, if system { 1 } else { 2 }, system, &sys_root, &mut out);
     }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
-    out.dedup_by(|a, b| a.path == b.path);
+    if !include_system {
+        out.retain(|a| !a.system);
+    }
+    // The same bundle can be reached by several paths (a link in /Applications and its target).
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|a| seen.insert(fs::canonicalize(&a.path).unwrap_or_else(|_| a.path.clone())));
     out.sort_by_key(|a| a.name.to_lowercase());
     out
 }
@@ -185,6 +192,25 @@ mod tests {
         assert_eq!(apps[1].bundle_id.as_deref(), Some("com.acme.foo"));
         assert_eq!(apps[1].version.as_deref(), Some("1.2.3"));
         assert_eq!(scan_apps(&env, true).len(), 3);
+    }
+
+    #[test]
+    fn linked_system_apps_count_as_system_and_appear_once() {
+        let t = tempfile::tempdir().unwrap();
+        let env = Env::fake(t.path());
+        let cryptex = t.path().join("System/Cryptexes/App/System/Applications");
+        fs::create_dir_all(&cryptex).unwrap();
+        fs::create_dir_all(t.path().join("Applications")).unwrap();
+        let safari = make_app(&cryptex, "Safari", "com.apple.Safari");
+        std::os::unix::fs::symlink(&safari, t.path().join("Applications/Safari.app")).unwrap();
+        make_app(&t.path().join("Applications"), "Foo", "com.acme.foo");
+
+        let user_apps = scan_apps(&env, false);
+        assert_eq!(user_apps.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), vec!["Foo"]);
+        let all = scan_apps(&env, true);
+        let safaris: Vec<_> = all.iter().filter(|a| a.name == "Safari").collect();
+        assert_eq!(safaris.len(), 1, "listed once");
+        assert!(safaris[0].system);
     }
 
     #[test]
