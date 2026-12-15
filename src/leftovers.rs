@@ -247,6 +247,18 @@ pub fn match_entry(entry: &str, kind: Kind, who: &Identity) -> Option<(Confidenc
         }
     }
 
+    // Quick Actions are named for people: `PeaZip, add to archive.workflow`, `PeaZip.workflow`.
+    if kind == Kind::Services && !who.names.is_empty() {
+        let stem = entry.strip_suffix(".workflow").unwrap_or(entry);
+        let head = stem.split([',', ':', '(']).next().unwrap_or(stem);
+        let head = head.split(" - ").next().unwrap_or(head);
+        let n = normalize(head);
+        if n.chars().count() >= 3 && who.names.contains(&n) {
+            return Some((Confidence::Medium, "Quick Action named after the app".into()));
+        }
+        return None;
+    }
+
     if kind.name_based() && !who.names.is_empty() {
         let stem = strip_tails(entry).trim_start_matches('.');
         let n = normalize(stem);
@@ -424,6 +436,11 @@ mod tests {
         assert_eq!(m("com.acme.foo.savedState", Kind::SavedState), Some(Confidence::High));
         assert_eq!(m("COM.ACME.FOO.helper.plist", Kind::Preferences), Some(Confidence::Medium));
         assert_eq!(m("group.com.acme.foo", Kind::GroupContainers), Some(Confidence::High));
+        assert_eq!(m("Foo, extract here (new folder).workflow", Kind::Services), Some(Confidence::Medium));
+        assert_eq!(m("Foo.workflow", Kind::Services), Some(Confidence::Medium));
+        assert_eq!(m("Foo - compress.workflow", Kind::Services), Some(Confidence::Medium));
+        assert_eq!(m("Foobar, open.workflow", Kind::Services), None);
+        assert_eq!(m("Resize with Foo.workflow", Kind::Services), None);
         assert_eq!(m("ABCDE12345.com.acme.foo", Kind::GroupContainers), Some(Confidence::High));
         assert_eq!(m("com.acme.foobar", Kind::Preferences), None);
         assert_eq!(m("com.acme.foo.pro.plist", Kind::Preferences), None, "belongs to another app");

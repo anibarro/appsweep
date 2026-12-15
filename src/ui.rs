@@ -1260,7 +1260,11 @@ fn load_icns(path: &Path) -> Option<egui::ColorImage> {
     let fam = icns::IconFamily::read(f).ok()?;
     let mut types = fam.available_icons();
     types.sort_by_key(|t| t.pixel_width());
-    let t = types.iter().find(|t| t.pixel_width() >= 64).or(types.last())?;
-    let img = fam.get_icon_with_type(*t).ok()?.convert_to(icns::PixelFormat::RGBA);
-    Some(egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.data()))
+    // Prefer the smallest image of at least 64 px, but some encodings (JPEG 2000 in older icons)
+    // cannot be decoded: fall back to whatever size does decode.
+    let (big, small): (Vec<_>, Vec<_>) = types.into_iter().partition(|t| t.pixel_width() >= 64);
+    big.into_iter().chain(small.into_iter().rev()).find_map(|t| {
+        let img = fam.get_icon_with_type(t).ok()?.convert_to(icns::PixelFormat::RGBA);
+        Some(egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.data()))
+    })
 }

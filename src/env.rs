@@ -27,6 +27,7 @@ pub enum Kind {
     LaunchDaemon,
     HelperTool,
     Plugins,
+    Services,
     Scripts,
     Receipts,
     Temp,
@@ -50,6 +51,7 @@ impl Kind {
             Kind::LaunchDaemon => "Launch Daemon",
             Kind::HelperTool => "Privileged Helper",
             Kind::Plugins => "Plug-in / Extension",
+            Kind::Services => "Quick Action / Service",
             Kind::Scripts => "Scripts",
             Kind::Receipts => "Install Receipt",
             Kind::Temp => "Temporary Files",
@@ -164,7 +166,9 @@ impl Env {
             d(ul.join("LaunchAgents"), Kind::LaunchAgent),
             d(ul.join("Internet Plug-Ins"), Kind::Plugins),
             d(ul.join("PreferencePanes"), Kind::Plugins),
-            d(ul.join("Services"), Kind::Plugins),
+            // Automator Quick Actions (`PeaZip, extract here.workflow`): matched by name only, and
+            // never offered as orphans, since people make their own.
+            SearchDir { path: ul.join("Services"), kind: Kind::Services, dot_only: false, orphan_scan: false, exec_prefix: false },
             d(ul.join("QuickLook"), Kind::Plugins),
             d(ul.join("Screen Savers"), Kind::Plugins),
             // ---- system-wide (usually need admin to delete) ----
@@ -179,6 +183,7 @@ impl Env {
             d(sl.join("Internet Plug-Ins"), Kind::Plugins),
             d(sl.join("PreferencePanes"), Kind::Plugins),
             d(sl.join("Screen Savers"), Kind::Plugins),
+            SearchDir { path: sl.join("Services"), kind: Kind::Services, dot_only: false, orphan_scan: false, exec_prefix: false },
             d(self.root.join("private/var/db/receipts"), Kind::Receipts),
         ];
         for p in &self.darwin_dirs {
