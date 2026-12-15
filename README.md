@@ -4,6 +4,8 @@ An AppCleaner-style uninstaller for macOS, written in Rust (egui). Two jobs:
 
 ![AppSweep](docs/screenshots/2-app-dark.png)
 
+**Download:** the latest `.dmg` is on the [Releases page](https://github.com/anibarro/appsweep/releases/latest).
+
 1. **Uninstall an app + everything it left behind.** Pick an app from the list, drop an `.app` on the
    window, or use *Open…*. AppSweep reads its `Info.plist` (bundle id, helpers, login items, privileged
    helpers) and lists matching files in ~40 locations: `~/Library/{Application Support, Caches,
@@ -38,6 +40,9 @@ cargo test --lib            # core logic is tested against a fake ~/Library
 cargo run --release         # on a Mac
 ./scripts/bundle.sh         # universal AppSweep.app + AppSweep.dmg in dist/
 ```
+
+**Releasing:** bump `version` in `Cargo.toml`, add `packaging/release-notes/vX.Y.Z.md`, then push a
+`vX.Y.Z` tag. CI builds the app and publishes a GitHub Release with the `.dmg` attached.
 Add `packaging/AppIcon.icns` before bundling for a custom icon. For other Macs to open a downloaded copy
 without a Gatekeeper warning, sign with a Developer ID (`CODESIGN_IDENTITY=...`) and notarise.
 

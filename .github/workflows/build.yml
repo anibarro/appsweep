@@ -1,5 +1,12 @@
 name: build
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+    tags: ['v*']   # pushing a tag like v1.0.0 publishes a GitHub Release
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   # Core logic is platform-independent, so test on Linux (fast, plenty of runners).
   test:
@@ -12,8 +19,23 @@ jobs:
     needs: test
     runs-on: macos-latest
     timeout-minutes: 60
+    permissions:
+      contents: write   # used only by the release step on tags
     steps:
       - uses: actions/checkout@v6
       - run: ./scripts/bundle.sh
       - uses: actions/upload-artifact@v6
         with: { name: AppSweep, path: dist/AppSweep.dmg }
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $VERSION"; exit 1
+          fi
+          cp dist/AppSweep.dmg "dist/AppSweep-$VERSION.dmg"
+          gh release create "$GITHUB_REF_NAME" "dist/AppSweep-$VERSION.dmg" \
+            --title "AppSweep ${GITHUB_REF_NAME%.0}" \
+            --notes-file "packaging/release-notes/$GITHUB_REF_NAME.md"

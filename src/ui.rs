@@ -295,6 +295,8 @@ impl SweepApp {
                     ui.painter().rect_filled(r, CornerRadius::same(7), p.accent);
                     theme::draw(ui.painter(), r.shrink(5.0), Icon::Sparkle, Color32::WHITE);
                     ui.label(theme::strong("AppSweep", 15.0));
+                    theme::pill(ui, &format!("v{}.{}", env!("CARGO_PKG_VERSION_MAJOR"), env!("CARGO_PKG_VERSION_MINOR")), p.weak)
+                        .on_hover_text(format!("AppSweep {}", env!("CARGO_PKG_VERSION")));
                     let full = ui.max_rect().width();
                     let used = full - ui.available_width();
                     let seg_w = 3.0 * 170.0 + 14.0;
