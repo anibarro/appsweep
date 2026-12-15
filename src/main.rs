@@ -7,7 +7,7 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1120.0, 740.0])
             .with_min_inner_size([860.0, 560.0])
             .with_drag_and_drop(true)
-            .with_title(concat!("AppSweep v", env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"))),
+            .with_title(format!("AppSweep v{}", { let v = env!("CARGO_PKG_VERSION"); v.strip_suffix(".0").unwrap_or(v) })),
         ..Default::default()
     };
     eframe::run_native(
