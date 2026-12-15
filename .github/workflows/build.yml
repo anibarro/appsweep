@@ -1,14 +1,17 @@
 name: build
 on: [push, pull_request, workflow_dispatch]
 jobs:
+  # Core logic is platform-independent, so test on Linux (fast, plenty of runners).
   test:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --lib
+  # Only the bundle needs a Mac.
   bundle:
     needs: test
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - run: ./scripts/bundle.sh
