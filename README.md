@@ -1,0 +1,39 @@
+# AppSweep
+
+An AppCleaner-style uninstaller for macOS, written in Rust (egui). Two jobs:
+
+1. **Uninstall an app + everything it left behind.** Pick an app from the list, drop an `.app` on the
+   window, or use *Open…*. AppSweep reads its `Info.plist` (bundle id, helpers, login items, privileged
+   helpers) and lists matching files in ~40 locations: `~/Library/{Application Support, Caches,
+   Preferences(+ByHost), Containers, Group Containers, Logs, Saved Application State, WebKit,
+   HTTPStorages, Cookies, LaunchAgents, Application Scripts, …}`, `/Library/{…, LaunchDaemons,
+   PrivilegedHelperTools}`, install receipts, per-user temp dirs, and `~/.name` / `~/.config/name`.
+2. **Clean up after apps you already deleted.** *Leftovers of removed apps* compares every entry in
+   those folders with what is installed now (including built-in macOS apps) and groups what nothing
+   owns. You can also type an app name or bundle id to search for its leftovers directly.
+
+## Safety model
+* Every match carries a confidence: **certain** (exact bundle-id match / launchd job that runs the app),
+  **likely** (id-related), **possible** (folder-name guesses, same-vendor files, dotfiles). Possible
+  items are never pre-ticked and weaker orphan guesses are hidden until you ask.
+* You always confirm. Default is *Move to Trash*; permanent delete is opt-in.
+* Removal is whitelisted to the known leftover folders; Apple (`com.apple.*`) entries, `~/.ssh`, shell
+  rc files, etc. are refused, symlinks are never followed.
+* System-wide files (`/Library/...`) trigger **one** administrator-password prompt.
+* The orphan scan is a heuristic: things installed outside `/Applications` (CLI tools, daemons) can look
+  orphaned. Read the list.
+
+## Build
+```bash
+cargo test --lib            # core logic is tested against a fake ~/Library
+cargo run --release         # on a Mac
+./scripts/bundle.sh         # universal AppSweep.app + AppSweep.dmg in dist/
+```
+Add `packaging/AppIcon.icns` before bundling for a custom icon. For other Macs to open a downloaded copy
+without a Gatekeeper warning, sign with a Developer ID (`CODESIGN_IDENTITY=...`) and notarise.
+
+**Full Disk Access:** macOS hides `~/Library/Containers` etc. from apps without it. Grant it in
+System Settings → Privacy & Security → Full Disk Access for a complete scan (AppSweep tells you when
+folders were unreadable).
+
+Dev aid: `APPSWEEP_FAKE_ROOT=/some/dir` runs the whole app against a fake filesystem tree.

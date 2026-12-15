@@ -1,0 +1,16 @@
+name: build
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --lib
+  bundle:
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/bundle.sh
+      - uses: actions/upload-artifact@v4
+        with: { name: AppSweep, path: dist/AppSweep.dmg }
