@@ -2,6 +2,8 @@
 
 An AppCleaner-style uninstaller for macOS, written in Rust (egui). Two jobs:
 
+![AppSweep](docs/screenshots/2-app-dark.png)
+
 1. **Uninstall an app + everything it left behind.** Pick an app from the list, drop an `.app` on the
    window, or use *Open…*. AppSweep reads its `Info.plist` (bundle id, helpers, login items, privileged
    helpers) and lists matching files in ~40 locations: `~/Library/{Application Support, Caches,
@@ -35,5 +37,7 @@ without a Gatekeeper warning, sign with a Developer ID (`CODESIGN_IDENTITY=...`)
 **Full Disk Access:** macOS hides `~/Library/Containers` etc. from apps without it. Grant it in
 System Settings → Privacy & Security → Full Disk Access for a complete scan (AppSweep tells you when
 folders were unreadable).
+
+The UI uses the [Inter](https://rsms.me/inter/) typeface (SIL Open Font License, see `assets/fonts/Inter-LICENSE.txt`).
 
 Dev aid: `APPSWEEP_FAKE_ROOT=/some/dir` runs the whole app against a fake filesystem tree.

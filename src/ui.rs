@@ -3,8 +3,10 @@ use appsweep::env::Env;
 use appsweep::leftovers::{find_leftovers, Confidence, Identity, Leftover};
 use appsweep::orphans::{find_orphans, OrphanGroup, OrphanReport};
 use appsweep::remove::{quit_app, remove_items, Mode, Report};
-use appsweep::util::{dir_size, human_size};
-use eframe::egui::{self, Color32, RichText};
+use appsweep::util::human_size;
+use crate::theme::{self, Icon};
+use appsweep::env::Kind;
+use eframe::egui::{self, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, RichText, Sense, Stroke};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -12,7 +14,6 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 enum Msg {
     Apps(Vec<AppInfo>),
     AppLeftovers(u64, Vec<Leftover>),
-    AppSize(PathBuf, u64),
     Progress(String),
     Orphans(OrphanReport),
     Query(String, Vec<Leftover>),
@@ -43,7 +44,6 @@ pub struct SweepApp {
     filter: String,
     show_system: bool,
     selected: Option<PathBuf>,
-    app_size: HashMap<PathBuf, u64>,
     req: u64,
     rows: Vec<Leftover>,
     rows_loading: bool,
@@ -59,11 +59,13 @@ pub struct SweepApp {
     status: String,
     last_report: Option<Report>,
     icons: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    expanded: HashSet<String>,
 }
 
 impl SweepApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_theme(egui::ThemePreference::System);
+        theme::install(&cc.egui_ctx);
         let (tx, rx) = channel();
         let mut s = SweepApp {
             env: Env::system(),
@@ -75,7 +77,6 @@ impl SweepApp {
             filter: String::new(),
             show_system: false,
             selected: None,
-            app_size: HashMap::new(),
             req: 0,
             rows: vec![],
             rows_loading: false,
@@ -89,6 +90,7 @@ impl SweepApp {
             status: String::new(),
             last_report: None,
             icons: HashMap::new(),
+            expanded: HashSet::new(),
         };
         s.reload_apps(&cc.egui_ctx);
         s
@@ -119,12 +121,6 @@ impl SweepApp {
             let who = Identity::from_app(&app, &all);
             let _ = tx.send(Msg::AppLeftovers(id, find_leftovers(&env, &who)));
         });
-        if !self.app_size.contains_key(&app_path(&self.selected)) {
-            let p = app_path(&self.selected);
-            self.spawn(ctx, move |_, tx| {
-                let _ = tx.send(Msg::AppSize(p.clone(), dir_size(&p)));
-            });
-        }
     }
 
     fn drain(&mut self, ctx: &egui::Context) {
@@ -144,9 +140,6 @@ impl SweepApp {
                         self.rows = rows;
                         self.rows_loading = false;
                     }
-                }
-                Msg::AppSize(p, s) => {
-                    self.app_size.insert(p, s);
                 }
                 Msg::Progress(s) => self.status = s,
                 Msg::Orphans(mut rep) => {
@@ -174,7 +167,7 @@ impl SweepApp {
                 }
                 Msg::Query(q, items) => {
                     for i in &items {
-                        if i.default_selected() && i.kind != appsweep::env::Kind::Application {
+                        if i.default_selected() && i.kind != Kind::Application {
                             self.checked.insert(i.path.clone());
                         }
                     }
@@ -250,310 +243,558 @@ impl SweepApp {
         self.pending = Some(Pending { items, quit_id, title, mode: Mode::Trash });
     }
 
-    // ───────────────────────── UI pieces ─────────────────────────
+    // ───────────────────────── views ─────────────────────────
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui);
+        egui::Panel::top("top")
+            .frame(egui::Frame::new().fill(p.sidebar).inner_margin(Margin::symmetric(18, 10)).stroke(Stroke::new(1.0, p.border)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // Brand mark.
+                    let (r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+                    ui.painter().rect_filled(r, CornerRadius::same(7), p.accent);
+                    theme::draw(ui.painter(), r.shrink(5.0), Icon::Sparkle, Color32::WHITE);
+                    ui.label(theme::strong("AppSweep", 15.0));
+                    let full = ui.max_rect().width();
+                    let used = full - ui.available_width();
+                    let seg_w = 2.0 * 170.0 + 10.0;
+                    ui.add_space(((full - seg_w) / 2.0 - used).max(12.0));
+                    theme::segmented(ui, &mut self.tab, &[(Tab::Apps, "Applications"), (Tab::Orphans, "Leftovers of removed apps")]);
+                });
+            });
+    }
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui);
+        let ctx = ui.ctx().clone();
+        egui::Panel::left("apps")
+            .default_size(300.0)
+            .size_range(240.0..=420.0)
+            .frame(egui::Frame::new().fill(p.sidebar).inner_margin(Margin { left: 12, right: 12, top: 14, bottom: 8 }).stroke(Stroke::new(1.0, p.border)))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .hint_text("Search applications")
+                        .desired_width(f32::INFINITY)
+                        .margin(Margin::symmetric(10, 7)),
+                );
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.show_system, RichText::new("Show macOS apps").size(12.5).color(p.weak));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new("Open…").size(12.5)).corner_radius(CornerRadius::same(7))).on_hover_text("Choose an .app anywhere on disk").clicked() {
+                            if let Some(path) = rfd::FileDialog::new().set_directory("/Applications").add_filter("Application", &["app"]).pick_file() {
+                                self.open_app_path(&ctx, &path);
+                            }
+                        }
+                    });
+                });
+                let f = self.filter.to_lowercase();
+                let list: Vec<AppInfo> = self
+                    .apps
+                    .iter()
+                    .filter(|a| f.is_empty() || a.name.to_lowercase().contains(&f))
+                    .filter(|a| self.show_system || !a.system)
+                    .cloned()
+                    .collect();
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("{} APPLICATIONS", list.len())).size(10.5).color(p.weak).family(theme::bold()));
+                ui.add_space(2.0);
+                if self.apps_loading && self.apps.is_empty() {
+                    ui.horizontal(|ui| { ui.spinner(); ui.label(RichText::new("Reading /Applications…").color(p.weak)); });
+                }
+                ui.spacing_mut().item_spacing.y = 2.0;
+                egui::ScrollArea::vertical().auto_shrink([false; 2]).show_rows(ui, 48.0, list.len(), |ui, range| {
+                    for app in &list[range] {
+                        if self.app_row(ui, app, &p).clicked() {
+                            self.select_app(&ctx, app);
+                        }
+                    }
+                });
+            });
+    }
+
+    fn app_row(&mut self, ui: &mut egui::Ui, app: &AppInfo, p: &theme::Palette) -> egui::Response {
+        let sel = self.selected.as_ref() == Some(&app.path);
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if sel {
+            ui.painter().rect_filled(rect, CornerRadius::same(9), p.accent);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(rect, CornerRadius::same(9), p.hover);
+        }
+        let tex = self.icon(ui.ctx(), app);
+        let ir = egui::Rect::from_min_size(rect.min + vec2(8.0, 7.0), vec2(32.0, 32.0));
+        paint_icon(ui, ir, tex.as_ref(), &app.name, p);
+        let (fg, sub) = if sel { (Color32::WHITE, Color32::from_white_alpha(190)) } else { (p.text, p.weak) };
+        let x = ir.right() + 10.0;
+        let max_w = rect.right() - x - 8.0;
+        let name = ui.painter().layout(app.name.clone(), FontId::new(13.5, theme::bold()), fg, max_w);
+        let subtitle = app.version.as_deref().map(|v| format!("Version {v}")).unwrap_or_else(|| "—".into());
+        let subtitle = if app.system { format!("{subtitle} · macOS") } else { subtitle };
+        let sub_g = ui.painter().layout(subtitle, FontId::proportional(11.5), sub, max_w);
+        ui.painter().galley(egui::pos2(x, rect.center().y - 15.0), name, fg);
+        ui.painter().galley(egui::pos2(x, rect.center().y + 2.0), sub_g, sub);
+        resp
+    }
 
     fn apps_tab(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let ctx = &ctx;
-        egui::Panel::left("apps").default_size(290.0).show(ui, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter applications…").desired_width(170.0));
-                if ui.button("Open…").on_hover_text("Choose an .app anywhere on disk").clicked() {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .set_directory("/Applications")
-                        .add_filter("Application", &["app"])
-                        .pick_file()
-                    {
-                        self.open_app_path(ctx, &p);
-                    }
-                }
-            });
-            ui.checkbox(&mut self.show_system, "Show built-in macOS apps");
-            ui.separator();
-            if self.apps_loading && self.apps.is_empty() {
-                ui.spinner();
-            }
-            let f = self.filter.to_lowercase();
-            let list: Vec<AppInfo> = self
-                .apps
-                .iter()
-                .filter(|a| f.is_empty() || a.name.to_lowercase().contains(&f))
-                .filter(|a| self.show_system || !a.system)
-                .cloned()
-                .collect();
-            egui::ScrollArea::vertical().auto_shrink([false; 2]).show_rows(ui, 34.0, list.len(), |ui, range| {
-                for app in &list[range] {
-                    let is_sel = self.selected.as_ref() == Some(&app.path);
-                    let tex = self.icon(ctx, app);
-                    let resp = ui
-                        .horizontal(|ui| {
-                            ui.set_height(30.0);
-                            match &tex {
-                                Some(t) => {
-                                    ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(26.0, 26.0)));
-                                }
-                                None => placeholder_icon(ui, &app.name, 26.0),
-                            }
-                            ui.selectable_label(is_sel, &app.name)
-                        })
-                        .inner;
-                    if resp.clicked() {
-                        self.select_app(ctx, app);
-                    }
-                }
-            });
-        });
+        self.sidebar(ui);
+        let p = theme::palette(ui);
+        let app = self.selected_app();
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            let Some(app) = self.selected_app() else {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(ui.available_height() / 3.0);
-                    ui.heading("Drop an application here");
-                    ui.label("…or pick one from the list. AppSweep will find everything it left on your Mac.");
-                });
-                return;
-            };
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                match self.icon(ctx, &app) {
-                    Some(t) => {
-                        ui.add(egui::Image::new(&t).fit_to_exact_size(egui::vec2(56.0, 56.0)));
-                    }
-                    None => placeholder_icon(ui, &app.name, 56.0),
+        if let Some(app) = &app {
+            if !self.rows_loading {
+                let sel: Vec<(PathBuf, u64)> = self.rows.iter().filter(|r| self.checked.contains(&r.path)).map(|r| (r.path.clone(), r.size)).collect();
+                let total = self.rows.len();
+                if let Some(true) = self.action_bar(ui, &sel, total) {
+                    self.ask_remove(sel, app.bundle_id.clone(), format!("Uninstall {}?", app.name));
                 }
-                ui.vertical(|ui| {
-                    ui.heading(&app.name);
-                    ui.label(
-                        RichText::new(format!(
-                            "{}  ·  {}{}",
-                            app.bundle_id.as_deref().unwrap_or("no bundle id"),
-                            app.version.as_deref().map(|v| format!("v{v}")).unwrap_or_default(),
-                            if app.mas { "  ·  Mac App Store" } else { "" },
-                        ))
-                        .weak(),
-                    );
-                    ui.label(RichText::new(app.path.display().to_string()).weak().small());
+            }
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(24, 20)))
+            .show(ui, |ui| {
+                let Some(app) = app else {
+                    self.drop_zone(ui, &ctx);
+                    return;
+                };
+                // Header card.
+                theme::card(&p).inner_margin(Margin::same(18)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
+                        let tex = self.icon(&ctx, &app);
+                        paint_icon(ui, ir, tex.as_ref(), &app.name, &p);
+                        ui.add_space(8.0);
+                        // Right column first, so the left one truncates instead of squeezing it.
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if !self.rows_loading {
+                                let total: u64 = self.rows.iter().map(|r| r.size).sum();
+                                ui.allocate_ui_with_layout(vec2(130.0, 60.0), Layout::top_down(Align::Max), |ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.label(theme::strong(human_size(total), 22.0));
+                                    ui.label(RichText::new(format!("in {} {}", self.rows.len(), if self.rows.len() == 1 { "place" } else { "places" })).color(p.weak));
+                                });
+                            }
+                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                ui.add(egui::Label::new(theme::strong(&app.name, 20.0)).truncate());
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(RichText::new(app.bundle_id.as_deref().unwrap_or("No bundle identifier")).color(p.weak));
+                                    if let Some(v) = &app.version {
+                                        theme::pill(ui, &format!("v{v}"), p.accent);
+                                    }
+                                    if app.mas {
+                                        theme::pill(ui, "Mac App Store", p.green);
+                                    }
+                                    if app.system {
+                                        theme::pill(ui, "Part of macOS", p.amber);
+                                    }
+                                });
+                                ui.add(egui::Label::new(RichText::new(pretty_path(&app.path)).size(11.5).color(p.weak)).truncate());
+                            });
+                        });
+                    });
+                });
+                ui.add_space(18.0);
+
+                if self.rows_loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Searching your Library for related files…").color(p.weak));
+                    });
+                    return;
+                }
+                let rows = self.rows.clone();
+                self.section_header(ui, "Found files", &rows);
+                ui.add_space(6.0);
+                theme::card(&p).inner_margin(Margin::same(6)).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("rows").auto_shrink([false, true]).show(ui, |ui| {
+                        self.file_rows(ui, &rows, &p);
+                    });
                 });
             });
-            ui.separator();
-            if self.rows_loading {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Looking for files…");
-                });
-                return;
-            }
-            let rows = self.rows.clone();
-            self.results_table(ui, &rows);
-            ui.add_space(6.0);
-            let sel: Vec<(PathBuf, u64)> = rows
-                .iter()
-                .filter(|r| self.checked.contains(&r.path))
-                .map(|r| (r.path.clone(), r.size))
-                .collect();
-            let total: u64 = sel.iter().map(|s| s.1).sum();
-            ui.horizontal(|ui| {
-                let label = format!("Remove {} selected ({})…", sel.len(), human_size(total));
-                if ui
-                    .add_enabled(!sel.is_empty() && !self.removing, egui::Button::new(RichText::new(label).strong()))
-                    .clicked()
-                {
-                    self.ask_remove(sel, app.bundle_id.clone(), format!("Uninstall {}", app.name));
-                }
-                if ui.button("Select all").clicked() {
-                    self.checked.extend(rows.iter().map(|r| r.path.clone()));
-                }
-                if ui.button("Select none").clicked() {
-                    for r in &rows {
+    }
+
+    fn section_header(&mut self, ui: &mut egui::Ui, title: &str, rows: &[Leftover]) {
+        let p = theme::palette(ui);
+        ui.horizontal(|ui| {
+            ui.label(theme::strong(title, 14.0));
+            ui.label(RichText::new(format!("{}", rows.len())).color(p.weak));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.link("Select none").clicked() {
+                    for r in rows {
                         self.checked.remove(&r.path);
                     }
                 }
+                ui.label(RichText::new("·").color(p.weak));
+                if ui.link("Select all").clicked() {
+                    self.checked.extend(rows.iter().map(|r| r.path.clone()));
+                }
+                ui.add_space(12.0);
+                legend(ui, &p);
             });
         });
     }
 
-    fn results_table(&mut self, ui: &mut egui::Ui, rows: &[Leftover]) {
-        egui::ScrollArea::both().id_salt("rows").auto_shrink([false; 2]).max_height(ui.available_height() - 40.0).show(ui, |ui| {
-            egui::Grid::new("grid").num_columns(5).striped(true).spacing([10.0, 6.0]).show(ui, |ui| {
-                for h in ["", "Type", "Size", "Match", "Location"] {
-                    ui.label(RichText::new(h).strong());
-                }
-                ui.end_row();
-                for r in rows {
-                    self.result_row(ui, r);
-                    ui.end_row();
-                }
-            });
-        });
-    }
-
-    fn result_row(&mut self, ui: &mut egui::Ui, r: &Leftover) {
-        let mut on = self.checked.contains(&r.path);
-        if ui.checkbox(&mut on, "").changed() {
-            if on { self.checked.insert(r.path.clone()); } else { self.checked.remove(&r.path); }
+    fn file_rows(&mut self, ui: &mut egui::Ui, rows: &[Leftover], p: &theme::Palette) {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for (i, r) in rows.iter().enumerate() {
+            if i > 0 {
+                let w = ui.available_width();
+                let (line, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
+                ui.painter().hline(line.x_range().shrink(12.0), line.center().y, Stroke::new(1.0, p.border.gamma_multiply(0.7)));
+            }
+            self.file_row(ui, r, p);
         }
-        ui.label(r.kind.label());
-        ui.label(human_size(r.size));
-        let (txt, col) = match r.confidence {
-            Confidence::High => ("certain", Color32::from_rgb(60, 160, 90)),
-            Confidence::Medium => ("likely", Color32::from_rgb(200, 150, 40)),
-            Confidence::Low => ("possible", Color32::from_rgb(190, 90, 70)),
-        };
-        ui.label(RichText::new(txt).color(col)).on_hover_text(&r.reason);
-        let resp = ui
-            .add(
-                egui::Label::new(RichText::new(pretty_path(&r.path)).monospace())
-                    .wrap_mode(egui::TextWrapMode::Extend)
-                    .sense(egui::Sense::click()),
-            )
-            .on_hover_text(format!("{}\n\nClick to reveal in Finder", r.path.display()));
-        if resp.clicked() {
+    }
+
+    fn file_row(&mut self, ui: &mut egui::Ui, r: &Leftover, p: &theme::Palette) {
+        let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
+        if row.hovered() {
+            ui.painter().rect_filled(rect, CornerRadius::same(8), p.hover);
+        }
+        let mut on = self.checked.contains(&r.path);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(12.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
+        child.spacing_mut().item_spacing.x = 10.0;
+
+        // Right side, laid out right-to-left.
+        if theme::icon_button(&mut child, Icon::Search, 26.0, p.weak).on_hover_text("Reveal in Finder").clicked() {
             reveal(&r.path);
+        }
+        child.allocate_ui_with_layout(vec2(70.0, 20.0), Layout::right_to_left(Align::Center), |ui| {
+            ui.label(theme::strong(human_size(r.size), 13.0));
+        });
+        let (txt, col) = conf_style(r.confidence, p);
+        theme::pill(&mut child, txt, col).on_hover_text(&r.reason);
+        child.allocate_ui_with_layout(vec2(130.0, 20.0), Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(r.kind.label()).size(12.0).color(p.weak));
+        });
+
+        // Left side fills the rest.
+        child.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if ui.checkbox(&mut on, "").changed() {
+                toggle(&mut self.checked, &r.path, on);
+            }
+            let (icon, tint) = if r.kind == Kind::Application {
+                (Icon::App, p.accent)
+            } else if r.is_dir {
+                (Icon::Folder, p.accent)
+            } else {
+                (Icon::File, p.weak)
+            };
+            theme::icon_tile(ui, 30.0, icon, tint);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let name = r.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let parent = r.path.parent().map(pretty_path).unwrap_or_default();
+                ui.add(egui::Label::new(theme::strong(name, 13.5)).truncate().selectable(false));
+                ui.add(egui::Label::new(RichText::new(parent).size(11.5).color(p.weak)).truncate().selectable(false));
+            });
+        });
+        let row = row.on_hover_text(r.path.display().to_string());
+        if row.clicked() {
+            let on = !self.checked.contains(&r.path);
+            toggle(&mut self.checked, &r.path, on);
+        }
+    }
+
+    /// Bottom bar with the selection summary. Returns Some(true) when "Remove…" was clicked.
+    fn action_bar(&mut self, ui: &mut egui::Ui, sel: &[(PathBuf, u64)], total: usize) -> Option<bool> {
+        let p = theme::palette(ui);
+        let size: u64 = sel.iter().map(|s| s.1).sum();
+        let mut clicked = None;
+        egui::Panel::bottom("actions")
+            .frame(egui::Frame::new().fill(p.sidebar).inner_margin(Margin::symmetric(24, 12)).stroke(Stroke::new(1.0, p.border)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(theme::strong(format!("{} of {} selected", sel.len(), total), 13.5));
+                        ui.label(RichText::new(format!("{} will be freed", human_size(size))).size(12.0).color(p.weak));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let label = if self.removing { "Removing…" } else { "Remove…" };
+                        if theme::primary(ui, label, !sel.is_empty() && !self.removing).clicked() {
+                            clicked = Some(true);
+                        }
+                        if self.removing {
+                            ui.spinner();
+                        }
+                    });
+                });
+            });
+        clicked
+    }
+
+    fn drop_zone(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let p = theme::palette(ui);
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let avail = ui.available_rect_before_wrap();
+        let size = vec2(avail.width().min(520.0), 300.0);
+        let rect = egui::Rect::from_center_size(avail.center() - vec2(0.0, 20.0), size);
+        let stroke = Stroke::new(1.5, if hovering { p.accent } else { p.border });
+        ui.painter().rect_filled(rect, CornerRadius::same(18), if hovering { p.accent_soft } else { p.card });
+        dashed_rect(ui, rect, stroke);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(28.0)).layout(Layout::top_down(Align::Center)));
+        child.add_space(34.0);
+        theme::icon_tile(&mut child, 64.0, Icon::ArrowDown, p.accent);
+        child.add_space(12.0);
+        child.label(theme::strong("Drop an app here", 18.0));
+        child.label(RichText::new("or pick one from the list to see every file it keeps on your Mac").color(p.weak));
+        child.add_space(10.0);
+        if theme::secondary(&mut child, "Choose an app…").clicked() {
+            if let Some(path) = rfd::FileDialog::new().set_directory("/Applications").add_filter("Application", &["app"]).pick_file() {
+                self.open_app_path(ctx, &path);
+            }
         }
     }
 
     fn orphans_tab(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let ctx = &ctx;
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.add_space(6.0);
-            ui.heading("Leftovers of apps you already removed");
-            ui.label("AppSweep compares your Library folders with the apps installed now and lists what nothing owns anymore. Review before deleting.");
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if ui.add_enabled(!self.scanning, egui::Button::new("Scan for orphaned files")).clicked() {
-                    self.scanning = true;
-                    self.status = "Scanning…".into();
-                    self.spawn(ctx, |env, tx| {
-                        let tx2 = tx.clone();
-                        let rep = find_orphans(&env, |m| {
-                            let _ = tx2.send(Msg::Progress(m.to_string()));
-                        });
-                        let _ = tx.send(Msg::Orphans(rep));
-                    });
-                }
-                if self.scanning {
-                    ui.spinner();
-                }
-                ui.separator();
-                ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("App name or bundle id, e.g. Slack or com.tinyspeck.slackmacgap").desired_width(380.0));
-                let q = self.query.trim().to_string();
-                if ui.add_enabled(!q.is_empty() && !self.scanning, egui::Button::new("Find its leftovers")).clicked() {
-                    self.scanning = true;
-                    let apps = self.apps.clone();
-                    self.spawn(ctx, move |env, tx| {
-                        let who = Identity::from_query(&q, &apps);
-                        let _ = tx.send(Msg::Query(q, find_leftovers(&env, &who)));
-                    });
-                }
-            });
-            ui.checkbox(&mut self.show_guesses, "Also show weaker guesses (folder-name matches, vendors still installed)");
+        let p = theme::palette(ui);
 
-            let Some(rep) = self.orphans.as_ref() else {
-                return;
-            };
-            if !rep.unreadable.is_empty() {
-                ui.colored_label(Color32::from_rgb(200, 150, 40), format!("{} folder(s) could not be read – grant Full Disk Access for a complete scan.", rep.unreadable.len()));
-                if ui.link("Open Full Disk Access settings").clicked() {
-                    let _ = std::process::Command::new("open")
-                        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
-                        .spawn();
-                }
-            }
-            ui.separator();
-
-            let groups: Vec<OrphanGroup> = rep
-                .groups
-                .iter()
-                .map(|g| {
-                    let mut g = g.clone();
-                    if !self.show_guesses && !g.key.starts_with("search:") {
-                        g.items.retain(|i| i.confidence > Confidence::Low);
-                    }
-                    g
-                })
-                .filter(|g| !g.items.is_empty())
-                .collect();
-
-            let all: Vec<&Leftover> = groups.iter().flat_map(|g| g.items.iter()).collect();
-            let sel: Vec<(PathBuf, u64)> = all
-                .iter()
-                .filter(|i| self.checked.contains(&i.path))
-                .map(|i| (i.path.clone(), i.size))
-                .collect();
-            let total: u64 = sel.iter().map(|s| s.1).sum();
-
-            egui::ScrollArea::both().id_salt("orph").auto_shrink([false; 2]).max_height(ui.available_height() - 40.0).show(ui, |ui| {
-                if groups.is_empty() {
-                    ui.label("Nothing to show.");
-                }
-                for g in &groups {
-                    let size: u64 = g.items.iter().map(|i| i.size).sum();
-                    let n_sel = g.items.iter().filter(|i| self.checked.contains(&i.path)).count();
-                    let mut all_on = n_sel == g.items.len();
-                    ui.horizontal(|ui| {
-                        if ui.checkbox(&mut all_on, "").changed() {
-                            for i in &g.items {
-                                if all_on { self.checked.insert(i.path.clone()); } else { self.checked.remove(&i.path); }
-                            }
+        // Visible groups after the "weaker guesses" filter.
+        let groups: Vec<OrphanGroup> = self
+            .orphans
+            .as_ref()
+            .map(|rep| {
+                rep.groups
+                    .iter()
+                    .map(|g| {
+                        let mut g = g.clone();
+                        if !self.show_guesses && !g.key.starts_with("search:") {
+                            g.items.retain(|i| i.confidence > Confidence::Low);
                         }
-                        egui::CollapsingHeader::new(
-                            RichText::new(format!("{}   —   {} item(s), {}", g.title, g.items.len(), human_size(size))).strong(),
-                        )
-                        .id_salt(&g.key)
+                        g
+                    })
+                    .filter(|g| !g.items.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let all: Vec<&Leftover> = groups.iter().flat_map(|g| g.items.iter()).collect();
+        let sel: Vec<(PathBuf, u64)> = all.iter().filter(|i| self.checked.contains(&i.path)).map(|i| (i.path.clone(), i.size)).collect();
+        if self.orphans.is_some() {
+            if let Some(true) = self.action_bar(ui, &sel, all.len()) {
+                self.ask_remove(sel, None, "Remove leftovers?".into());
+            }
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(28, 22)))
+            .show(ui, |ui| {
+                ui.label(RichText::new("Leftovers of removed apps").heading());
+                ui.label(RichText::new("AppSweep compares your Library folders with the apps installed right now and lists files nothing owns anymore. Review the list before removing anything.").color(p.weak));
+                ui.add_space(14.0);
+
+                theme::card(&p).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let label = if self.scanning { "Scanning…" } else { "Scan this Mac" };
+                        if theme::primary(ui, label, !self.scanning).clicked() {
+                            self.scanning = true;
+                            self.status = "Scanning…".into();
+                            self.spawn(&ctx, |env, tx| {
+                                let tx2 = tx.clone();
+                                let rep = find_orphans(&env, |m| {
+                                    let _ = tx2.send(Msg::Progress(m.to_string()));
+                                });
+                                let _ = tx.send(Msg::Orphans(rep));
+                            });
+                        }
+                        ui.add_space(8.0);
+                        let (r, _) = ui.allocate_exact_size(vec2(1.0, 28.0), Sense::hover());
+                        ui.painter().rect_filled(r, 0.0, p.border);
+                        ui.add_space(8.0);
+                        let w = (ui.available_width() - 120.0).clamp(160.0, 420.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.query)
+                                .hint_text("Or look up one app: name or bundle id (e.g. Slack)")
+                                .desired_width(w)
+                                .margin(Margin::symmetric(10, 7)),
+                        );
+                        let q = self.query.trim().to_string();
+                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (theme::secondary(ui, "Find leftovers").clicked() || enter) && !q.is_empty() && !self.scanning {
+                            self.scanning = true;
+                            let apps = self.apps.clone();
+                            self.spawn(&ctx, move |env, tx| {
+                                let who = Identity::from_query(&q, &apps);
+                                let _ = tx.send(Msg::Query(q, find_leftovers(&env, &who)));
+                            });
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut self.show_guesses, RichText::new("Include weaker guesses (folder-name matches, vendors that are still installed)").size(12.5).color(p.weak));
+                    if self.scanning {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.add(egui::Label::new(RichText::new(&self.status).size(12.0).color(p.weak)).truncate());
+                        });
+                    }
+                });
+                ui.add_space(14.0);
+
+                let Some(rep) = self.orphans.as_ref() else {
+                    empty_state(ui, &p, Icon::Search, "Nothing scanned yet", "Run a scan to find caches, preferences and support files left behind by apps you deleted.");
+                    return;
+                };
+                if !rep.unreadable.is_empty() {
+                    egui::Frame::new()
+                        .fill(p.amber.gamma_multiply(0.12))
+                        .stroke(Stroke::new(1.0, p.amber.gamma_multiply(0.5)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
-                            egui::Grid::new(format!("g-{}", g.key)).num_columns(5).striped(true).spacing([10.0, 6.0]).show(ui, |ui| {
-                                for r in &g.items {
-                                    self.result_row(ui, r);
-                                    ui.end_row();
+                            ui.horizontal(|ui| {
+                                theme::icon_tile(ui, 22.0, Icon::Warn, p.amber);
+                                ui.label(format!("{} folder(s) could not be read. Grant Full Disk Access for a complete scan.", rep.unreadable.len()));
+                                if ui.link("Open settings").clicked() {
+                                    let _ = std::process::Command::new("open")
+                                        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+                                        .spawn();
                                 }
                             });
                         });
-                    });
+                    ui.add_space(10.0);
                 }
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let label = format!("Remove {} selected ({})…", sel.len(), human_size(total));
-                if ui.add_enabled(!sel.is_empty() && !self.removing, egui::Button::new(RichText::new(label).strong())).clicked() {
-                    self.ask_remove(sel, None, "Remove leftovers".into());
+                if groups.is_empty() {
+                    empty_state(ui, &p, Icon::Check, "All clean", "No leftovers found. Tick “Include weaker guesses” to see less certain matches.");
+                    return;
                 }
-                if ui.button("Select none").clicked() {
-                    for i in &all {
-                        self.checked.remove(&i.path);
-                    }
-                }
-            });
-        });
-    }
-
-    fn confirm_window(&mut self, ctx: &egui::Context) {
-        let Some(p) = &mut self.pending else { return };
-        let mut action: Option<bool> = None;
-        let total: u64 = p.items.iter().map(|i| i.1).sum();
-        egui::Window::new(&p.title)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label(format!("{} item(s), {} in total.", p.items.len(), human_size(total)));
-                if p.items.iter().any(|(path, _)| !path.starts_with(&self.env.home)) {
-                    ui.label("Some items are system-wide and will ask for your administrator password.");
-                }
-                ui.add_space(4.0);
-                ui.radio_value(&mut p.mode, Mode::Trash, "Move to Trash (can be undone)");
-                ui.radio_value(&mut p.mode, Mode::Permanent, "Delete immediately (cannot be undone)");
-                ui.add_space(8.0);
+                let total: u64 = all.iter().map(|i| i.size).sum();
                 ui.horizontal(|ui| {
-                    if ui.button(RichText::new("Remove").strong()).clicked() {
-                        action = Some(true);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        action = Some(false);
+                    ui.label(theme::strong(format!("{} {} left files behind", groups.len(), if groups.len() == 1 { "app" } else { "apps" }), 14.0));
+                    ui.label(RichText::new(format!("{} in total", human_size(total))).color(p.weak));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.link("Select none").clicked() {
+                            for i in &all {
+                                self.checked.remove(&i.path);
+                            }
+                        }
+                        ui.add_space(12.0);
+                        legend(ui, &p);
+                    });
+                });
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().id_salt("orph").auto_shrink([false; 2]).show(ui, |ui| {
+                    for g in &groups {
+                        self.group_card(ui, g, &p);
+                        ui.add_space(8.0);
                     }
                 });
             });
+    }
+
+    fn group_card(&mut self, ui: &mut egui::Ui, g: &OrphanGroup, p: &theme::Palette) {
+        let open = self.expanded.contains(&g.key);
+        theme::card(p).inner_margin(Margin::same(6)).show(ui, |ui| {
+            let (rect, head) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
+            if head.hovered() {
+                ui.painter().rect_filled(rect, CornerRadius::same(8), p.hover);
+            }
+            let n_sel = g.items.iter().filter(|i| self.checked.contains(&i.path)).count();
+            let mut all_on = n_sel == g.items.len();
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(12.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
+            child.spacing_mut().item_spacing.x = 10.0;
+            let size: u64 = g.items.iter().map(|i| i.size).sum();
+            child.label(theme::strong(human_size(size), 13.5));
+            let best = g.items.iter().map(|i| i.confidence).max().unwrap_or(Confidence::Low);
+            let (txt, col) = conf_style(best, p);
+            theme::pill(&mut child, txt, col);
+            child.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if ui.checkbox(&mut all_on, "").changed() {
+                    for i in &g.items {
+                        toggle(&mut self.checked, &i.path, all_on);
+                    }
+                }
+                let (cr, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                theme::draw(ui.painter(), cr, if open { Icon::ChevronDown } else { Icon::ChevronRight }, p.weak);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add(egui::Label::new(theme::strong(&g.title, 14.0)).truncate().selectable(false));
+                    let partial = if n_sel > 0 && n_sel < g.items.len() { format!(" · {n_sel} selected") } else { String::new() };
+                    ui.label(RichText::new(format!("{} {}{partial}", g.items.len(), if g.items.len() == 1 { "item" } else { "items" })).size(11.5).color(p.weak));
+                });
+            });
+            if head.clicked() {
+                if open { self.expanded.remove(&g.key); } else { self.expanded.insert(g.key.clone()); }
+            }
+            if open {
+                ui.add_space(2.0);
+                theme::rule(ui);
+                self.file_rows(ui, &g.items, p);
+            }
+        });
+    }
+
+    fn confirm_modal(&mut self, ctx: &egui::Context) {
+        if self.pending.is_none() {
+            return;
+        }
+        let p = if ctx.global_style().visuals.dark_mode { theme::DARK } else { theme::LIGHT };
+        let mut action: Option<bool> = None;
+        let admin_roots = [self.env.sys_lib(), self.env.root.join("private")];
+        let pend = self.pending.as_mut().unwrap();
+        let total: u64 = pend.items.iter().map(|i| i.1).sum();
+        let resp = egui::Modal::new(egui::Id::unique("confirm"))
+            .frame(theme::card(&p).inner_margin(Margin::same(24)).corner_radius(CornerRadius::same(16)))
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(RichText::new(&pend.title).heading());
+                ui.label(RichText::new(format!("{} {} · {}", pend.items.len(), if pend.items.len() == 1 { "item" } else { "items" }, human_size(total))).color(p.weak));
+                ui.add_space(14.0);
+                for (mode, title, sub) in [
+                    (Mode::Trash, "Move to Trash", "Recommended. You can put things back from the Trash."),
+                    (Mode::Permanent, "Delete immediately", "Frees the space now. This cannot be undone."),
+                ] {
+                    let on = pend.mode == mode;
+                    let fr = egui::Frame::new()
+                        .fill(if on { p.accent_soft } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::new(1.0, if on { p.accent } else { p.border }))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.radio_value(&mut pend.mode, mode, "");
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.label(theme::strong(title, 13.5));
+                                    ui.label(RichText::new(sub).size(12.0).color(p.weak));
+                                });
+                            });
+                        });
+                    if fr.response.interact(Sense::click()).clicked() {
+                        pend.mode = mode;
+                    }
+                    ui.add_space(6.0);
+                }
+                if pend.items.iter().any(|(path, _)| admin_roots.iter().any(|r| path.starts_with(r))) {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Some files are system-wide, so macOS will ask for your password.").size(12.0).color(p.amber));
+                }
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let go = if pend.mode == Mode::Permanent { theme::danger(ui, "Delete") } else { theme::primary(ui, "Move to Trash", true) };
+                        if go.clicked() {
+                            action = Some(true);
+                        }
+                        if theme::secondary(ui, "Cancel").clicked() {
+                            action = Some(false);
+                        }
+                    });
+                });
+            });
+        if resp.should_close() && action.is_none() {
+            action = Some(false);
+        }
         match action {
             Some(true) => {
                 let p = self.pending.take().unwrap();
@@ -576,6 +817,32 @@ impl SweepApp {
         }
     }
 
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui);
+        if self.status.is_empty() && self.last_report.is_none() {
+            return;
+        }
+        egui::Panel::bottom("status")
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(18, 6)).stroke(Stroke::new(1.0, p.border)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(RichText::new(&self.status).size(12.0).color(p.weak)).truncate());
+                    if let Some(r) = &self.last_report {
+                        if !r.failed.is_empty() {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.menu_button(RichText::new(format!("{} could not be removed", r.failed.len())).size(12.0).color(p.red), |ui| {
+                                    for (path, why) in &r.failed {
+                                        ui.label(RichText::new(format!("{}\n{}", path.display(), why)).size(12.0));
+                                        ui.separator();
+                                    }
+                                });
+                            });
+                        }
+                    }
+                });
+            });
+    }
+
     fn open_app_path(&mut self, ctx: &egui::Context, p: &Path) {
         if let Some(app) = read_app(p, false) {
             if !self.apps.iter().any(|a| a.path == app.path) {
@@ -593,57 +860,112 @@ impl SweepApp {
 impl eframe::App for SweepApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let ctx = &ctx;
-        self.drain(ctx);
+        self.drain(&ctx);
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         for p in dropped {
-            self.open_app_path(ctx, &p);
+            self.open_app_path(&ctx, &p);
         }
         if self.scanning || self.rows_loading || self.removing {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-
-        egui::Panel::top("tabs").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, Tab::Apps, "Applications");
-                ui.selectable_value(&mut self.tab, Tab::Orphans, "Leftovers of removed apps");
-            });
-        });
-        egui::Panel::bottom("status").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if self.removing || self.scanning {
-                    ui.spinner();
-                }
-                ui.label(RichText::new(&self.status).weak());
-                if let Some(r) = &self.last_report {
-                    if !r.failed.is_empty() {
-                        ui.menu_button(RichText::new(format!("{} failed", r.failed.len())).color(Color32::from_rgb(200, 80, 60)), |ui| {
-                            for (p, why) in &r.failed {
-                                ui.label(format!("{}: {}", p.display(), why));
-                            }
-                        });
-                    }
-                }
-            });
-        });
+        self.top_bar(ui);
+        self.status_bar(ui);
         match self.tab {
             Tab::Apps => self.apps_tab(ui),
             Tab::Orphans => self.orphans_tab(ui),
         }
-        self.confirm_window(ctx);
+        self.confirm_modal(&ctx);
+
+        // Whole-window highlight while an app is dragged over the window.
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) && self.tab == Tab::Orphans {
+            let p = theme::palette(ui);
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
+            let r = ctx.content_rect().shrink(10.0);
+            painter.rect_filled(r, CornerRadius::same(16), p.accent_soft);
+            painter.text(r.center(), Align2::CENTER_CENTER, "Drop to inspect this app", FontId::new(20.0, theme::bold()), p.text);
+        }
     }
 }
 
 // ───────────────────────── helpers ─────────────────────────
 
-fn app_path(p: &Option<PathBuf>) -> PathBuf {
-    p.clone().unwrap_or_default()
+fn toggle(set: &mut HashSet<PathBuf>, p: &Path, on: bool) {
+    if on {
+        set.insert(p.to_path_buf());
+    } else {
+        set.remove(p);
+    }
+}
+
+fn conf_style(c: Confidence, p: &theme::Palette) -> (&'static str, Color32) {
+    match c {
+        Confidence::High => ("Certain", p.green),
+        Confidence::Medium => ("Likely", p.amber),
+        Confidence::Low => ("Possible", p.red),
+    }
+}
+
+fn legend(ui: &mut egui::Ui, p: &theme::Palette) {
+    let (r, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+    theme::draw(ui.painter(), r, Icon::Info, p.weak);
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(320.0);
+        for c in [Confidence::High, Confidence::Medium, Confidence::Low] {
+            ui.horizontal(|ui| {
+                let (t, col) = conf_style(c, p);
+                theme::pill(ui, t, col);
+                ui.label(match c {
+                    Confidence::High => "exact identifier match — pre-selected",
+                    Confidence::Medium => "closely related — pre-selected",
+                    Confidence::Low => "a guess by name — review before ticking",
+                });
+            });
+        }
+    });
+}
+
+fn empty_state(ui: &mut egui::Ui, p: &theme::Palette, icon: Icon, title: &str, body: &str) {
+    ui.add_space(40.0);
+    ui.vertical_centered(|ui| {
+        theme::icon_tile(ui, 56.0, icon, p.accent);
+        ui.add_space(8.0);
+        ui.label(theme::strong(title, 16.0));
+        ui.label(RichText::new(body).color(p.weak));
+    });
+}
+
+fn paint_icon(ui: &egui::Ui, rect: egui::Rect, tex: Option<&egui::TextureHandle>, name: &str, p: &theme::Palette) {
+    match tex {
+        Some(t) => {
+            ui.painter().image(t.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        None => {
+            let r = rect.shrink(rect.width() * 0.06);
+            ui.painter().rect_filled(r, CornerRadius::same((r.width() * 0.24) as u8), p.hover);
+            ui.painter().rect_stroke(r, CornerRadius::same((r.width() * 0.24) as u8), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+            ui.painter().text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                name.chars().next().unwrap_or('?').to_uppercase().to_string(),
+                FontId::new(r.width() * 0.46, theme::bold()),
+                p.weak,
+            );
+        }
+    }
+}
+
+fn dashed_rect(ui: &egui::Ui, r: egui::Rect, stroke: Stroke) {
+    let rr = r.shrink(1.0);
+    let pts = [rr.left_top(), rr.right_top(), rr.right_bottom(), rr.left_bottom(), rr.left_top()];
+    for w in pts.windows(2) {
+        ui.painter().extend(egui::Shape::dashed_line(&[w[0], w[1]], stroke, 8.0, 6.0));
+    }
 }
 
 fn pretty_path(p: &Path) -> String {
     if let Some(home) = std::env::var_os("HOME") {
-        if let Ok(rest) = p.strip_prefix(home) {
-            return format!("~/{}", rest.display());
+        if let Ok(rest) = p.strip_prefix(&home) {
+            return if rest.as_os_str().is_empty() { "~".into() } else { format!("~/{}", rest.display()) };
         }
     }
     p.display().to_string()
@@ -651,18 +973,6 @@ fn pretty_path(p: &Path) -> String {
 
 fn reveal(p: &Path) {
     let _ = std::process::Command::new("open").arg("-R").arg(p).spawn();
-}
-
-fn placeholder_icon(ui: &mut egui::Ui, name: &str, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    ui.painter().rect_filled(rect, size * 0.22, ui.visuals().widgets.inactive.bg_fill);
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        name.chars().next().unwrap_or('?').to_uppercase().to_string(),
-        egui::FontId::proportional(size * 0.5),
-        ui.visuals().text_color(),
-    );
 }
 
 /// Decode a ~128px representation of an .icns file.
@@ -673,8 +983,5 @@ fn load_icns(path: &Path) -> Option<egui::ColorImage> {
     types.sort_by_key(|t| t.pixel_width());
     let t = types.iter().find(|t| t.pixel_width() >= 64).or(types.last())?;
     let img = fam.get_icon_with_type(*t).ok()?.convert_to(icns::PixelFormat::RGBA);
-    Some(egui::ColorImage::from_rgba_unmultiplied(
-        [img.width() as usize, img.height() as usize],
-        img.data(),
-    ))
+    Some(egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.data()))
 }

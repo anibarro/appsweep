@@ -199,7 +199,7 @@ pub fn find_orphans(env: &Env, mut progress: impl FnMut(&str)) -> OrphanReport {
                     confidence: Confidence::Low,
                 });
                 g.confidence = g.confidence.max(conf);
-                g.items.push(Leftover { path: path.clone(), kind: dir.kind, confidence: conf, size: 0, reason: why });
+                g.items.push(Leftover { path: path.clone(), kind: dir.kind, confidence: conf, size: 0, is_dir: false, reason: why });
             };
 
             // launchd jobs: the program they run is the strongest evidence either way.

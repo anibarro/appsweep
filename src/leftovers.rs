@@ -32,6 +32,7 @@ pub struct Leftover {
     pub kind: Kind,
     pub confidence: Confidence,
     pub size: u64,
+    pub is_dir: bool,
     pub reason: String,
 }
 
@@ -317,7 +318,7 @@ fn launchd_points_into(plist_path: &Path, app: &Path) -> bool {
 /// Find all leftovers for `who`. Includes the app bundle itself when `who.app_path` is set.
 pub fn find_leftovers(env: &Env, who: &Identity) -> Vec<Leftover> {
     let mut found: Vec<Leftover> = Vec::new();
-    let mk = |path: PathBuf, kind, confidence, reason: String| Leftover { path, kind, confidence, size: 0, reason };
+    let mk = |path: PathBuf, kind, confidence, reason: String| Leftover { path, kind, confidence, size: 0, is_dir: false, reason };
 
     if let Some(app) = &who.app_path {
         if let Some(folder) = app_folder(env, app, who) {
@@ -393,6 +394,7 @@ pub fn finish(mut found: Vec<Leftover>) -> Vec<Leftover> {
     }
     for l in &mut kept {
         l.size = dir_size(&l.path);
+        l.is_dir = fs::symlink_metadata(&l.path).map(|m| m.is_dir()).unwrap_or(false);
     }
     kept.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.path.cmp(&b.path)));
     kept
