@@ -7,10 +7,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: cargo test --lib
-  # Only the bundle needs a Mac.
+  # Only the bundle needs a Mac. Intel runners queue far less than Apple Silicon ones, and the
+  # script cross-compiles both architectures into one universal app anyway.
   bundle:
     needs: test
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
