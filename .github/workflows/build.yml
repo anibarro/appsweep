@@ -26,16 +26,28 @@ jobs:
       - run: ./scripts/bundle.sh
       - uses: actions/upload-artifact@v6
         with: { name: AppSweep, path: dist/AppSweep.dmg }
+      # Publishes a release for the version in Cargo.toml if it has none yet: bumping the version
+      # on main is all a release takes. Pushing a vX.Y.Z tag by hand works too.
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+          TAG="v$VERSION"
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "$TAG" ]]; then
             echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $VERSION"; exit 1
           fi
-          cp dist/AppSweep.dmg "dist/AppSweep-$VERSION.dmg"
-          gh release create "$GITHUB_REF_NAME" "dist/AppSweep-$VERSION.dmg" \
-            --title "AppSweep ${GITHUB_REF_NAME%.0}" \
-            --notes-file "packaging/release-notes/$GITHUB_REF_NAME.md"
+          DMG="dist/AppSweep-$VERSION.dmg"
+          cp dist/AppSweep.dmg "$DMG"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+              gh release upload "$TAG" "$DMG" --clobber
+            else
+              echo "Release $TAG already exists; bump the version in Cargo.toml to publish a new one."
+            fi
+          else
+            NOTES="packaging/release-notes/$TAG.md"
+            if [ -f "$NOTES" ]; then ARGS=(--notes-file "$NOTES"); else ARGS=(--generate-notes); fi
+            gh release create "$TAG" "$DMG" --target "$GITHUB_SHA" --title "AppSweep ${TAG%.0}" "${ARGS[@]}"
+          fi

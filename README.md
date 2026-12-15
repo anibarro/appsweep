@@ -41,8 +41,9 @@ cargo run --release         # on a Mac
 ./scripts/bundle.sh         # universal AppSweep.app + AppSweep.dmg in dist/
 ```
 
-**Releasing:** bump `version` in `Cargo.toml`, add `packaging/release-notes/vX.Y.Z.md`, then push a
-`vX.Y.Z` tag. CI builds the app and publishes a GitHub Release with the `.dmg` attached.
+**Releasing:** bump `version` in `Cargo.toml`, add `packaging/release-notes/vX.Y.Z.md`, and push to
+`main`. CI builds the app and, if `vX.Y.Z` has no release yet, publishes one (tag included) with the
+`.dmg` attached.
 Add `packaging/AppIcon.icns` before bundling for a custom icon. For other Macs to open a downloaded copy
 without a Gatekeeper warning, sign with a Developer ID (`CODESIGN_IDENTITY=...`) and notarise.
 
