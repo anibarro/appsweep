@@ -30,6 +30,7 @@ pub enum Kind {
     Scripts,
     Receipts,
     Temp,
+    RecentDocs,
     Dotfile,
 }
 
@@ -52,6 +53,7 @@ impl Kind {
             Kind::Scripts => "Scripts",
             Kind::Receipts => "Install Receipt",
             Kind::Temp => "Temporary Files",
+            Kind::RecentDocs => "Recent Documents list",
             Kind::Dotfile => "Config (dotfile)",
         }
     }
@@ -143,6 +145,11 @@ impl Env {
             d(ul.join("Containers"), Kind::Containers),
             d(ul.join("Group Containers"), Kind::GroupContainers),
             d(ul.join("Application Scripts"), Kind::Scripts),
+            // macOS's per-app "Open Recent" lists (`com.vendor.app.sfl2/3/4`).
+            d(
+                ul.join("Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments"),
+                Kind::RecentDocs,
+            ),
             d(ul.join("Logs"), Kind::Logs),
             d(ul.join("Logs/DiagnosticReports"), Kind::Logs),
             d(ul.join("Saved Application State"), Kind::SavedState),

@@ -279,6 +279,8 @@ mod tests {
         touch(&lib.join("Caches/com.gone.app/x"));
         touch(&lib.join("Saved Application State/com.gone.app.savedState/w"));
         touch(&lib.join("Group Containers/ABCDE12345.com.gone.app/x"));
+        touch(&lib.join("Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.gone.app.sfl4"));
+        touch(&lib.join("Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.acme.alive.sfl4"));
         // vendor still installed -> low confidence
         touch(&lib.join("Preferences/com.google.keystone.plist"));
         // name based -> low confidence
@@ -306,7 +308,7 @@ mod tests {
         let keys: Vec<(&str, Confidence, usize)> =
             r.groups.iter().map(|g| (g.key.as_str(), g.confidence, g.items.len())).collect();
 
-        assert!(keys.contains(&("com.gone.app", Confidence::High, 4)), "{keys:?}");
+        assert!(keys.contains(&("com.gone.app", Confidence::High, 5)), "{keys:?}");
         assert!(keys.contains(&("com.dead.agent", Confidence::High, 1)), "{keys:?}");
         assert!(keys.contains(&("com.google.keystone", Confidence::Low, 1)), "{keys:?}");
         assert!(keys.contains(&("oldeditor", Confidence::Low, 1)), "{keys:?}");

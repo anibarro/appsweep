@@ -58,7 +58,7 @@ pub struct Identity {
 
 const KNOWN_TAILS: &[&str] = &[
     ".plist", ".savedstate", ".binarycookies", ".lockfile", ".plist.lockfile", ".sfl", ".sfl2",
-    ".sfl3", ".log", ".ips", ".crash", ".diag", ".bom", ".helper", ".shipit", ".tmp", ".db",
+    ".sfl3", ".sfl4", ".log", ".ips", ".crash", ".diag", ".bom", ".helper", ".shipit", ".tmp", ".db",
     ".sqlite", ".pkg",
 ];
 
@@ -369,6 +369,7 @@ mod tests {
         touch(&env.sys_lib().join("LaunchDaemons/com.acme.foo.helper.plist"));
         touch(&env.sys_lib().join("PrivilegedHelperTools/com.acme.foo.helper"));
         touch(&env.home.join(".foo/config"));
+        touch(&lib.join("Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.acme.foo.sfl4"));
         // must NOT be claimed:
         touch(&lib.join("Preferences/com.acme.foo.pro.plist"));
         touch(&lib.join("Preferences/com.other.thing.plist"));
@@ -409,10 +410,11 @@ mod tests {
             "Library/PrivilegedHelperTools/com.acme.foo.helper",
             "Users/tester/Library/LaunchAgents/updater.plist",
             "Users/tester/.foo",
+            "Users/tester/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.acme.foo.sfl4",
         ] {
             assert!(rel.iter().any(|r| r == expect), "missing {expect}\nfound: {rel:#?}");
         }
-        assert_eq!(rel.len(), 13, "extra matches: {rel:#?}");
+        assert_eq!(rel.len(), 14, "extra matches: {rel:#?}");
         assert!(found.iter().all(|l| l.size > 0));
         let dot = found.iter().find(|l| l.kind == Kind::Dotfile).unwrap();
         assert!(!dot.default_selected());
