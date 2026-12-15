@@ -16,6 +16,15 @@ pub enum Mode {
     Permanent,
 }
 
+/// Which allowlist applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Policy {
+    /// App bundles and their leftovers ([`check_removable`]).
+    Uninstall,
+    /// System junk locations ([`crate::junk::check_junk_removable`]).
+    Junk,
+}
+
 #[derive(Debug, Default)]
 pub struct Report {
     pub removed: Vec<PathBuf>,
@@ -146,6 +155,8 @@ fn remove_one(env: &Env, path: &Path, mode: Mode, taken: &mut Vec<PathBuf>) -> O
     if path.symlink_metadata().is_err() {
         return Outcome::Done; // already gone
     }
+    // Moving something that is already in the Trash into the Trash would free nothing.
+    let mode = if path.starts_with(env.home.join(".Trash")) { Mode::Permanent } else { mode };
     let res = match mode {
         Mode::Permanent => remove_permanent(path),
         Mode::Trash => {
@@ -237,6 +248,7 @@ pub fn remove_items(
     env: &Env,
     items: &[(PathBuf, u64)],
     mode: Mode,
+    policy: Policy,
     mut progress: impl FnMut(&str),
 ) -> Report {
     let mut rep = Report::default();
@@ -244,7 +256,11 @@ pub fn remove_items(
     let mut admin: Vec<(PathBuf, u64)> = vec![];
 
     for (path, size) in items {
-        if let Err(why) = check_removable(env, path) {
+        let allowed = match policy {
+            Policy::Uninstall => check_removable(env, path),
+            Policy::Junk => crate::junk::check_junk_removable(env, path),
+        };
+        if let Err(why) = allowed {
             rep.failed.push((path.clone(), format!("refused: {why}")));
             continue;
         }
@@ -350,7 +366,7 @@ mod tests {
             (lib.join("Preferences/com.foo.plist"), 1),
             (env.home.join("Documents"), 1), // refused
         ];
-        let r = remove_items(&env, &items, Mode::Trash, |_| {});
+        let r = remove_items(&env, &items, Mode::Trash, Policy::Uninstall, |_| {});
         assert_eq!(r.removed.len(), 3, "{r:?}");
         assert_eq!(r.failed.len(), 1);
         assert!(r.failed[0].1.starts_with("refused"));
@@ -359,7 +375,7 @@ mod tests {
         assert_eq!(trash.len(), 3);
 
         touch(&lib.join("Caches/Bar/c"));
-        let r = remove_items(&env, &[(lib.join("Caches/Bar"), 1)], Mode::Permanent, |_| {});
+        let r = remove_items(&env, &[(lib.join("Caches/Bar"), 1)], Mode::Permanent, Policy::Uninstall, |_| {});
         assert_eq!(r.removed.len(), 1);
         assert!(!lib.join("Caches/Bar").exists());
         assert_eq!(fs::read_dir(env.home.join(".Trash")).unwrap().count(), 3);
@@ -374,9 +390,33 @@ mod tests {
         touch(&precious.join("keep.txt"));
         fs::create_dir_all(lib.join("Application Support")).unwrap();
         std::os::unix::fs::symlink(&precious, lib.join("Application Support/Foo")).unwrap();
-        let r = remove_items(&env, &[(lib.join("Application Support/Foo"), 0)], Mode::Permanent, |_| {});
+        let r = remove_items(&env, &[(lib.join("Application Support/Foo"), 0)], Mode::Permanent, Policy::Uninstall, |_| {});
         assert_eq!(r.removed.len(), 1);
         assert!(precious.join("keep.txt").exists(), "target of the symlink must survive");
+    }
+
+    #[test]
+    fn junk_policy_and_trash_contents() {
+        let t = tempfile::tempdir().unwrap();
+        let env = Env::fake(t.path());
+        touch(&env.home.join(".Trash/old.zip"));
+        touch(&env.user_lib().join("Caches/com.foo/x"));
+        touch(&env.home.join("Documents/keep.txt"));
+        let items = vec![
+            (env.home.join(".Trash/old.zip"), 1),
+            (env.user_lib().join("Caches/com.foo"), 1),
+            (env.home.join("Documents/keep.txt"), 1),
+        ];
+        let r = remove_items(&env, &items, Mode::Trash, Policy::Junk, |_| {});
+        assert_eq!(r.removed.len(), 2, "{r:?}");
+        assert!(env.home.join("Documents/keep.txt").exists());
+        let trash: Vec<String> = fs::read_dir(env.home.join(".Trash")).unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(trash, vec!["com.foo"], "Trash items are deleted for real, not re-trashed");
+        // The uninstall policy must not accept junk-only paths like Trash contents.
+        touch(&env.home.join(".Trash/again"));
+        let r = remove_items(&env, &[(env.home.join(".Trash/again"), 1)], Mode::Permanent, Policy::Uninstall, |_| {});
+        assert_eq!(r.removed.len(), 0);
     }
 
     #[test]

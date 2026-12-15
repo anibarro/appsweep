@@ -2,7 +2,8 @@ use appsweep::apps::{read_app, scan_apps, AppInfo};
 use appsweep::env::Env;
 use appsweep::leftovers::{find_leftovers, Confidence, Identity, Leftover};
 use appsweep::orphans::{find_orphans, OrphanGroup, OrphanReport};
-use appsweep::remove::{quit_app, remove_items, Mode, Report};
+use appsweep::junk::{removal_paths, scan_junk, Category, JunkItem, JunkReport, Safety};
+use appsweep::remove::{quit_app, remove_items, Mode, Policy, Report};
 use appsweep::util::human_size;
 use crate::theme::{self, Icon};
 use appsweep::env::Kind;
@@ -17,20 +18,25 @@ enum Msg {
     Progress(String),
     Orphans(OrphanReport),
     Query(String, Vec<Leftover>),
-    Removed(Report, bool),
+    Junk(JunkReport),
+    Removed(Report, Tab),
 }
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Apps,
     Orphans,
+    Junk,
 }
 
 struct Pending {
     items: Vec<(PathBuf, u64)>,
+    /// Junk items whose folders are emptied rather than removed (expanded in the worker).
+    junk: Vec<JunkItem>,
     quit_id: Option<String>,
     title: String,
     mode: Mode,
+    policy: Policy,
 }
 
 pub struct SweepApp {
@@ -60,6 +66,8 @@ pub struct SweepApp {
     last_report: Option<Report>,
     icons: HashMap<PathBuf, Option<egui::TextureHandle>>,
     expanded: HashSet<String>,
+    junk: Option<JunkReport>,
+    junk_scanning: bool,
 }
 
 impl SweepApp {
@@ -91,6 +99,8 @@ impl SweepApp {
             last_report: None,
             icons: HashMap::new(),
             expanded: HashSet::new(),
+            junk: None,
+            junk_scanning: false,
         };
         s.reload_apps(&cc.egui_ctx);
         s
@@ -190,7 +200,21 @@ impl SweepApp {
                     }
                     self.scanning = false;
                 }
-                Msg::Removed(rep, was_app_tab) => {
+                Msg::Junk(rep) => {
+                    for (_, items) in &rep.groups {
+                        for i in items {
+                            if i.default_selected() {
+                                self.checked.insert(i.path.clone());
+                            } else {
+                                self.checked.remove(&i.path);
+                            }
+                        }
+                    }
+                    self.status = format!("Found {} of junk.", human_size(rep.total()));
+                    self.junk = Some(rep);
+                    self.junk_scanning = false;
+                }
+                Msg::Removed(rep, from_tab) => {
                     self.removing = false;
                     let gone: HashSet<&PathBuf> = rep.removed.iter().collect();
                     self.rows.retain(|r| !gone.contains(&r.path));
@@ -210,9 +234,12 @@ impl SweepApp {
                         if rep.failed.is_empty() { String::new() } else { format!(" {} failed.", rep.failed.len()) }
                     );
                     self.last_report = Some(rep);
-                    if was_app_tab {
+                    if from_tab == Tab::Apps {
                         self.selected = None;
                         self.rows.clear();
+                    }
+                    if from_tab == Tab::Junk {
+                        self.start_junk_scan(ctx);
                     }
                     self.reload_apps(ctx);
                 }
@@ -240,7 +267,19 @@ impl SweepApp {
         if items.is_empty() {
             return;
         }
-        self.pending = Some(Pending { items, quit_id, title, mode: Mode::Trash });
+        self.pending = Some(Pending { items, junk: vec![], quit_id, title, mode: Mode::Trash, policy: Policy::Uninstall });
+    }
+
+    fn start_junk_scan(&mut self, ctx: &egui::Context) {
+        self.junk_scanning = true;
+        self.status = "Measuring junk…".into();
+        self.spawn(ctx, |env, tx| {
+            let tx2 = tx.clone();
+            let rep = scan_junk(&env, |m| {
+                let _ = tx2.send(Msg::Progress(m.to_string()));
+            });
+            let _ = tx.send(Msg::Junk(rep));
+        });
     }
 
     // ───────────────────────── views ─────────────────────────
@@ -258,9 +297,13 @@ impl SweepApp {
                     ui.label(theme::strong("AppSweep", 15.0));
                     let full = ui.max_rect().width();
                     let used = full - ui.available_width();
-                    let seg_w = 2.0 * 170.0 + 10.0;
+                    let seg_w = 3.0 * 170.0 + 14.0;
                     ui.add_space(((full - seg_w) / 2.0 - used).max(12.0));
-                    theme::segmented(ui, &mut self.tab, &[(Tab::Apps, "Applications"), (Tab::Orphans, "Leftovers of removed apps")]);
+                    theme::segmented(
+                        ui,
+                        &mut self.tab,
+                        &[(Tab::Apps, "Applications"), (Tab::Orphans, "Leftovers of removed apps"), (Tab::Junk, "System Junk")],
+                    );
                 });
             });
     }
@@ -463,53 +506,91 @@ impl SweepApp {
     }
 
     fn file_row(&mut self, ui: &mut egui::Ui, r: &Leftover, p: &theme::Palette) {
+        let (txt, col) = conf_style(r.confidence, p);
+        let icon = if r.kind == Kind::Application { Icon::App } else if r.is_dir { Icon::Folder } else { Icon::File };
+        self.row(
+            ui,
+            p,
+            RowSpec {
+                path: &r.path,
+                title: r.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                subtitle: r.path.parent().map(pretty_path).unwrap_or_default(),
+                kind: r.kind.label(),
+                pill: (txt, col),
+                pill_tip: &r.reason,
+                size: r.size,
+                icon,
+            },
+        );
+    }
+
+    fn junk_row(&mut self, ui: &mut egui::Ui, j: &JunkItem, p: &theme::Palette) {
+        let (txt, col) = safety_style(j.safety, p);
+        let where_ = j.path.parent().map(pretty_path).unwrap_or_default();
+        let subtitle = if j.contents_only {
+            format!("contents of {}", pretty_path(&j.path))
+        } else if j.detail.is_empty() {
+            where_
+        } else {
+            format!("{} · {}", j.detail, where_)
+        };
+        self.row(
+            ui,
+            p,
+            RowSpec {
+                path: &j.path,
+                title: j.title.clone(),
+                subtitle,
+                kind: "",
+                pill: (txt, col),
+                pill_tip: safety_tip(j.safety),
+                size: j.size,
+                icon: if j.is_dir { Icon::Folder } else { Icon::File },
+            },
+        );
+    }
+
+    fn row(&mut self, ui: &mut egui::Ui, p: &theme::Palette, r: RowSpec<'_>) {
         let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
         if row.hovered() {
             ui.painter().rect_filled(rect, CornerRadius::same(8), p.hover);
         }
-        let mut on = self.checked.contains(&r.path);
+        let mut on = self.checked.contains(r.path);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(12.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
         child.spacing_mut().item_spacing.x = 10.0;
 
         // Right side, laid out right-to-left.
         if theme::icon_button(&mut child, Icon::Search, 26.0, p.weak).on_hover_text("Reveal in Finder").clicked() {
-            reveal(&r.path);
+            reveal(r.path);
         }
         child.allocate_ui_with_layout(vec2(70.0, 20.0), Layout::right_to_left(Align::Center), |ui| {
             ui.label(theme::strong(human_size(r.size), 13.0));
         });
-        let (txt, col) = conf_style(r.confidence, p);
-        theme::pill(&mut child, txt, col).on_hover_text(&r.reason);
-        child.allocate_ui_with_layout(vec2(130.0, 20.0), Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(r.kind.label()).size(12.0).color(p.weak));
-        });
+        theme::pill(&mut child, r.pill.0, r.pill.1).on_hover_text(r.pill_tip);
+        if !r.kind.is_empty() {
+            child.allocate_ui_with_layout(vec2(130.0, 20.0), Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(r.kind).size(12.0).color(p.weak));
+            });
+        }
 
         // Left side fills the rest.
         child.with_layout(Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             if ui.checkbox(&mut on, "").changed() {
-                toggle(&mut self.checked, &r.path, on);
+                toggle(&mut self.checked, r.path, on);
             }
-            let (icon, tint) = if r.kind == Kind::Application {
-                (Icon::App, p.accent)
-            } else if r.is_dir {
-                (Icon::Folder, p.accent)
-            } else {
-                (Icon::File, p.weak)
-            };
-            theme::icon_tile(ui, 30.0, icon, tint);
+            let tint = if r.icon == Icon::File { p.weak } else { p.accent };
+            theme::icon_tile(ui, 30.0, r.icon, tint);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                let name = r.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                let parent = r.path.parent().map(pretty_path).unwrap_or_default();
-                ui.add(egui::Label::new(theme::strong(name, 13.5)).truncate().selectable(false));
-                ui.add(egui::Label::new(RichText::new(parent).size(11.5).color(p.weak)).truncate().selectable(false));
+                ui.add(egui::Label::new(theme::strong(r.title, 13.5)).truncate().selectable(false));
+                ui.add(egui::Label::new(RichText::new(r.subtitle).size(11.5).color(p.weak)).truncate().selectable(false));
             });
         });
         let row = row.on_hover_text(r.path.display().to_string());
         if row.clicked() {
-            let on = !self.checked.contains(&r.path);
-            toggle(&mut self.checked, &r.path, on);
+            let on = !self.checked.contains(r.path);
+            toggle(&mut self.checked, r.path, on);
         }
     }
 
@@ -653,22 +734,7 @@ impl SweepApp {
                     return;
                 };
                 if !rep.unreadable.is_empty() {
-                    egui::Frame::new()
-                        .fill(p.amber.gamma_multiply(0.12))
-                        .stroke(Stroke::new(1.0, p.amber.gamma_multiply(0.5)))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(14, 10))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                theme::icon_tile(ui, 22.0, Icon::Warn, p.amber);
-                                ui.label(format!("{} folder(s) could not be read. Grant Full Disk Access for a complete scan.", rep.unreadable.len()));
-                                if ui.link("Open settings").clicked() {
-                                    let _ = std::process::Command::new("open")
-                                        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
-                                        .spawn();
-                                }
-                            });
-                        });
+                    fda_banner(ui, &p, rep.unreadable.len());
                     ui.add_space(10.0);
                 }
                 if groups.is_empty() {
@@ -717,7 +783,8 @@ impl SweepApp {
             theme::pill(&mut child, txt, col);
             child.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                if ui.checkbox(&mut all_on, "").changed() {
+                let partial = n_sel > 0 && n_sel < g.items.len();
+                if ui.add(egui::Checkbox::new(&mut all_on, "").indeterminate(partial)).changed() {
                     for i in &g.items {
                         toggle(&mut self.checked, &i.path, all_on);
                     }
@@ -742,6 +809,142 @@ impl SweepApp {
         });
     }
 
+    fn junk_tab(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let p = theme::palette(ui);
+        let groups: Vec<(Category, Vec<JunkItem>)> = self.junk.as_ref().map(|r| r.groups.clone()).unwrap_or_default();
+        let all: Vec<&JunkItem> = groups.iter().flat_map(|g| g.1.iter()).collect();
+        let chosen: Vec<JunkItem> = all.iter().filter(|i| self.checked.contains(&i.path)).map(|i| (*i).clone()).collect();
+        let sel: Vec<(PathBuf, u64)> = chosen.iter().map(|i| (i.path.clone(), i.size)).collect();
+        if self.junk.is_some() {
+            if let Some(true) = self.action_bar(ui, &sel, all.len()) {
+                let n = sel.len();
+                self.pending = Some(Pending {
+                    items: sel,
+                    junk: chosen,
+                    quit_id: None,
+                    title: format!("Clean up {n} {}?", if n == 1 { "item" } else { "items" }),
+                    mode: Mode::Permanent,
+                    policy: Policy::Junk,
+                });
+            }
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(28, 22)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("System Junk").heading());
+                        ui.label(RichText::new("Caches, logs, developer leftovers and other files macOS and your apps can recreate. Safe items are pre-selected; everything else is up to you.").color(p.weak));
+                    });
+                });
+                ui.add_space(14.0);
+
+                theme::card(&p).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let label = if self.junk_scanning { "Measuring…" } else if self.junk.is_some() { "Scan again" } else { "Scan for junk" };
+                        if theme::primary(ui, label, !self.junk_scanning && !self.removing).clicked() {
+                            self.start_junk_scan(&ctx);
+                        }
+                        ui.add_space(8.0);
+                        if self.junk_scanning {
+                            ui.spinner();
+                            ui.add(egui::Label::new(RichText::new(&self.status).size(12.0).color(p.weak)).truncate());
+                        } else if let Some(r) = &self.junk {
+                            let selected: u64 = all.iter().filter(|i| self.checked.contains(&i.path)).map(|i| i.size).sum();
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(theme::strong(format!("{} can be freed", human_size(r.total())), 15.0));
+                                ui.label(RichText::new(format!("{} selected · quit other apps first for the best result", human_size(selected))).size(12.0).color(p.weak));
+                            });
+                        } else {
+                            ui.label(RichText::new("Nothing is deleted until you review the results and confirm.").color(p.weak));
+                        }
+                    });
+                });
+                ui.add_space(14.0);
+
+                let Some(rep) = self.junk.as_ref() else {
+                    empty_state(ui, &p, Icon::Sparkle, "Reclaim disk space", "Scan to measure caches, logs, Xcode data, old installers, the Trash and device backups.");
+                    return;
+                };
+                if !rep.unreadable.is_empty() {
+                    fda_banner(ui, &p, rep.unreadable.len());
+                    ui.add_space(10.0);
+                }
+                if groups.is_empty() {
+                    empty_state(ui, &p, Icon::Check, "Nothing to clean", "Your Mac has no junk in the places AppSweep looks.");
+                    return;
+                }
+                egui::ScrollArea::vertical().id_salt("junk").auto_shrink([false; 2]).show(ui, |ui| {
+                    for (cat, items) in &groups {
+                        self.junk_card(ui, *cat, items, &p);
+                        ui.add_space(8.0);
+                    }
+                });
+            });
+    }
+
+    fn junk_card(&mut self, ui: &mut egui::Ui, cat: Category, items: &[JunkItem], p: &theme::Palette) {
+        let key = format!("junk:{cat:?}");
+        let open = self.expanded.contains(&key);
+        theme::card(p).inner_margin(Margin::same(6)).show(ui, |ui| {
+            let (rect, head) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::click());
+            if head.hovered() {
+                ui.painter().rect_filled(rect, CornerRadius::same(8), p.hover);
+            }
+            let n_sel = items.iter().filter(|i| self.checked.contains(&i.path)).count();
+            let mut all_on = n_sel == items.len();
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(12.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
+            child.spacing_mut().item_spacing.x = 10.0;
+            let size: u64 = items.iter().map(|i| i.size).sum();
+            child.allocate_ui_with_layout(vec2(80.0, 20.0), Layout::right_to_left(Align::Center), |ui| {
+                ui.label(theme::strong(human_size(size), 14.0));
+            });
+            let (txt, col) = safety_style(cat.safety(), p);
+            theme::pill(&mut child, txt, col).on_hover_text(safety_tip(cat.safety()));
+            child.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let partial = n_sel > 0 && n_sel < items.len();
+                if ui.add(egui::Checkbox::new(&mut all_on, "").indeterminate(partial)).changed() {
+                    for i in items {
+                        toggle(&mut self.checked, &i.path, all_on);
+                    }
+                }
+                let (cr, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                theme::draw(ui.painter(), cr, if open { Icon::ChevronDown } else { Icon::ChevronRight }, p.weak);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let count = format!("  {} {}", items.len(), if items.len() == 1 { "item" } else { "items" });
+                    let partial = if n_sel > 0 && n_sel < items.len() { format!(", {n_sel} selected") } else { String::new() };
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.label(theme::strong(cat.title(), 14.0));
+                        ui.label(RichText::new(format!("{count}{partial}")).size(12.0).color(p.weak));
+                    });
+                    ui.add(egui::Label::new(RichText::new(cat.description()).size(12.0).color(p.weak)).truncate().selectable(false));
+                });
+            });
+            if head.clicked() {
+                if open { self.expanded.remove(&key); } else { self.expanded.insert(key.clone()); }
+            }
+            if open {
+                ui.add_space(2.0);
+                theme::rule(ui);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (i, it) in items.iter().enumerate() {
+                    if i > 0 {
+                        let w = ui.available_width();
+                        let (line, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
+                        ui.painter().hline(line.x_range().shrink(12.0), line.center().y, Stroke::new(1.0, p.border.gamma_multiply(0.7)));
+                    }
+                    self.junk_row(ui, it, p);
+                }
+            }
+        });
+    }
+
     fn confirm_modal(&mut self, ctx: &egui::Context) {
         if self.pending.is_none() {
             return;
@@ -758,9 +961,18 @@ impl SweepApp {
                 ui.label(RichText::new(&pend.title).heading());
                 ui.label(RichText::new(format!("{} {} · {}", pend.items.len(), if pend.items.len() == 1 { "item" } else { "items" }, human_size(total))).color(p.weak));
                 ui.add_space(14.0);
+                let junk = pend.policy == Policy::Junk;
                 for (mode, title, sub) in [
-                    (Mode::Trash, "Move to Trash", "Recommended. You can put things back from the Trash."),
-                    (Mode::Permanent, "Delete immediately", "Frees the space now. This cannot be undone."),
+                    (
+                        Mode::Trash,
+                        "Move to Trash",
+                        if junk { "Keeps a copy until you empty the Trash, so no space is freed yet." } else { "Recommended. You can put things back from the Trash." },
+                    ),
+                    (
+                        Mode::Permanent,
+                        "Delete immediately",
+                        if junk { "Recommended for junk. Frees the space now; this cannot be undone." } else { "Frees the space now. This cannot be undone." },
+                    ),
                 ] {
                     let on = pend.mode == mode;
                     let fr = egui::Frame::new()
@@ -783,6 +995,9 @@ impl SweepApp {
                         pend.mode = mode;
                     }
                     ui.add_space(6.0);
+                }
+                if junk && pend.junk.iter().any(|j| j.category == Category::Trash) {
+                    ui.label(RichText::new("Items already in the Trash are always deleted for good.").size(12.0).color(p.weak));
                 }
                 if pend.items.iter().any(|(path, _)| admin_roots.iter().any(|r| path.starts_with(r))) {
                     ui.add_space(4.0);
@@ -809,16 +1024,22 @@ impl SweepApp {
                 let p = self.pending.take().unwrap();
                 self.removing = true;
                 self.status = "Removing…".into();
-                let was_app_tab = self.tab == Tab::Apps;
+                let from_tab = self.tab;
                 self.spawn(ctx, move |env, tx| {
                     if let Some(id) = &p.quit_id {
                         quit_app(id);
                     }
+                    // Folders that are emptied rather than removed (sandboxed app caches).
+                    let items: Vec<(PathBuf, u64)> = if p.junk.is_empty() {
+                        p.items.clone()
+                    } else {
+                        p.junk.iter().flat_map(removal_paths).collect()
+                    };
                     let tx2 = tx.clone();
-                    let rep = remove_items(&env, &p.items, p.mode, |m| {
+                    let rep = remove_items(&env, &items, p.mode, p.policy, |m| {
                         let _ = tx2.send(Msg::Progress(m.to_string()));
                     });
-                    let _ = tx.send(Msg::Removed(rep, was_app_tab));
+                    let _ = tx.send(Msg::Removed(rep, from_tab));
                 });
             }
             Some(false) => self.pending = None,
@@ -874,7 +1095,7 @@ impl eframe::App for SweepApp {
         for p in dropped {
             self.open_app_path(&ctx, &p);
         }
-        if self.scanning || self.rows_loading || self.removing {
+        if self.scanning || self.rows_loading || self.removing || self.junk_scanning {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         self.top_bar(ui);
@@ -882,11 +1103,12 @@ impl eframe::App for SweepApp {
         match self.tab {
             Tab::Apps => self.apps_tab(ui),
             Tab::Orphans => self.orphans_tab(ui),
+            Tab::Junk => self.junk_tab(ui),
         }
         self.confirm_modal(&ctx);
 
         // Whole-window highlight while an app is dragged over the window.
-        if ctx.input(|i| !i.raw.hovered_files.is_empty()) && self.tab == Tab::Orphans {
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) && self.tab != Tab::Apps {
             let p = theme::palette(ui);
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
             let r = ctx.content_rect().shrink(10.0);
@@ -897,6 +1119,52 @@ impl eframe::App for SweepApp {
 }
 
 // ───────────────────────── helpers ─────────────────────────
+
+struct RowSpec<'a> {
+    path: &'a Path,
+    title: String,
+    subtitle: String,
+    kind: &'a str,
+    pill: (&'static str, Color32),
+    pill_tip: &'a str,
+    size: u64,
+    icon: Icon,
+}
+
+fn safety_style(s: Safety, p: &theme::Palette) -> (&'static str, Color32) {
+    match s {
+        Safety::Safe => ("Safe", p.green),
+        Safety::Review => ("Review", p.amber),
+        Safety::Caution => ("Caution", p.red),
+    }
+}
+
+fn safety_tip(s: Safety) -> &'static str {
+    match s {
+        Safety::Safe => "Recreated automatically. Pre-selected.",
+        Safety::Review => "Probably not needed, but check first. Not pre-selected.",
+        Safety::Caution => "May be the only copy of something. Not pre-selected.",
+    }
+}
+
+fn fda_banner(ui: &mut egui::Ui, p: &theme::Palette, n: usize) {
+    egui::Frame::new()
+        .fill(p.amber.gamma_multiply(0.12))
+        .stroke(Stroke::new(1.0, p.amber.gamma_multiply(0.5)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                theme::icon_tile(ui, 22.0, Icon::Warn, p.amber);
+                ui.label(format!("{n} folder(s) could not be read. Grant Full Disk Access for a complete scan."));
+                if ui.link("Open settings").clicked() {
+                    let _ = std::process::Command::new("open")
+                        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+                        .spawn();
+                }
+            });
+        });
+}
 
 fn toggle(set: &mut HashSet<PathBuf>, p: &Path, on: bool) {
     if on {

@@ -13,6 +13,13 @@ An AppCleaner-style uninstaller for macOS, written in Rust (egui). Two jobs:
 2. **Clean up after apps you already deleted.** *Leftovers of removed apps* compares every entry in
    those folders with what is installed now (including built-in macOS apps) and groups what nothing
    owns. You can also type an app name or bundle id to search for its leftovers directly.
+3. **Clean system junk.** *System Junk* measures what macOS and your apps can recreate or no longer
+   need: user, system and sandboxed-app caches, logs and crash reports, Xcode DerivedData / device
+   support / simulator caches, Homebrew / npm / pip / Cargo / Gradle caches, downloaded iOS updates,
+   Mail attachment downloads, the Trash, `.dmg`/`.pkg` installers older than 30 days in Downloads,
+   saved window states, and iPhone/iPad backups. Items are tagged **Safe** (pre-selected),
+   **Review** or **Caution** (never pre-selected: Trash, installers, window states, device backups).
+   Only these exact locations can be cleaned; the allowlist lives in `src/junk.rs`.
 
 ## Safety model
 * Every match carries a confidence: **certain** (exact bundle-id match / launchd job that runs the app),

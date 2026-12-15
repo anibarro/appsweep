@@ -6,6 +6,7 @@
 
 pub mod apps;
 pub mod env;
+pub mod junk;
 pub mod leftovers;
 pub mod orphans;
 pub mod remove;
