@@ -74,8 +74,10 @@ pub struct SearchDir {
     pub kind: Kind,
     /// Only consider entries whose name starts with '.' (used for `~`).
     pub dot_only: bool,
-    /// Include in the "removed apps" orphan scan (false for `~` and `~/.config`).
+    /// Include in the "removed apps" orphan scan (false for `~`, `~/.config`, crash reports).
     pub orphan_scan: bool,
+    /// Entries are named `<Executable>_…` / `<Executable>-…` (crash reports), not by bundle id.
+    pub exec_prefix: bool,
 }
 
 impl Env {
@@ -134,7 +136,8 @@ impl Env {
     pub fn search_dirs(&self) -> Vec<SearchDir> {
         let ul = self.user_lib();
         let sl = self.sys_lib();
-        let d = |path: PathBuf, kind: Kind| SearchDir { path, kind, dot_only: false, orphan_scan: true };
+        let d = |path: PathBuf, kind: Kind| SearchDir { path, kind, dot_only: false, orphan_scan: true, exec_prefix: false };
+        let crash = |path: PathBuf| SearchDir { path, kind: Kind::Logs, dot_only: false, orphan_scan: false, exec_prefix: true };
 
         let mut v = vec![
             // ---- per-user ----
@@ -151,7 +154,8 @@ impl Env {
                 Kind::RecentDocs,
             ),
             d(ul.join("Logs"), Kind::Logs),
-            d(ul.join("Logs/DiagnosticReports"), Kind::Logs),
+            crash(ul.join("Logs/DiagnosticReports")),
+            crash(ul.join("Application Support/CrashReporter")),
             d(ul.join("Saved Application State"), Kind::SavedState),
             d(ul.join("Autosave Information"), Kind::SavedState),
             d(ul.join("WebKit"), Kind::WebData),
@@ -168,7 +172,7 @@ impl Env {
             d(sl.join("Caches"), Kind::Caches),
             d(sl.join("Preferences"), Kind::Preferences),
             d(sl.join("Logs"), Kind::Logs),
-            d(sl.join("Logs/DiagnosticReports"), Kind::Logs),
+            crash(sl.join("Logs/DiagnosticReports")),
             d(sl.join("LaunchAgents"), Kind::LaunchAgent),
             d(sl.join("LaunchDaemons"), Kind::LaunchDaemon),
             d(sl.join("PrivilegedHelperTools"), Kind::HelperTool),
@@ -181,8 +185,8 @@ impl Env {
             v.push(d(p.clone(), Kind::Temp));
         }
         // Name-based only: `~/.foo` and `~/.config/foo`.
-        v.push(SearchDir { path: self.home.clone(), kind: Kind::Dotfile, dot_only: true, orphan_scan: false });
-        v.push(SearchDir { path: self.home.join(".config"), kind: Kind::Dotfile, dot_only: false, orphan_scan: false });
+        v.push(SearchDir { path: self.home.clone(), kind: Kind::Dotfile, dot_only: true, orphan_scan: false, exec_prefix: false });
+        v.push(SearchDir { path: self.home.join(".config"), kind: Kind::Dotfile, dot_only: false, orphan_scan: false, exec_prefix: false });
         v
     }
 

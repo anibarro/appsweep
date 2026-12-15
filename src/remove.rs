@@ -47,10 +47,16 @@ pub fn check_removable(env: &Env, path: &Path) -> Result<(), String> {
     // Applications: only whole `.app` bundles.
     for apps in [env.root.join("Applications"), env.home.join("Applications")] {
         if path.starts_with(&apps) && path != apps {
-            return if name.ends_with(".app") {
+            // An app's own folder (`/Applications/DaVinci Resolve`): a direct child that holds an app.
+            let own_folder = path.parent() == Some(apps.as_path())
+                && !name.eq_ignore_ascii_case("Utilities")
+                && fs::read_dir(path).is_ok_and(|rd| {
+                    rd.flatten().any(|e| e.path().extension().is_some_and(|x| x == "app"))
+                });
+            return if name.ends_with(".app") || own_folder {
                 Ok(())
             } else {
-                Err("only .app bundles may be removed from Applications".into())
+                Err("only apps and app folders may be removed from Applications".into())
             };
         }
     }

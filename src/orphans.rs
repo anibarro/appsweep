@@ -108,6 +108,15 @@ impl Installed {
         })
     }
 
+    /// App-group ids without the TLD: `coconut-flavour.coconutbattery`.
+    fn owns_tldless(&self, stem: &str) -> bool {
+        self.ids.iter().any(|i| {
+            i.split_once('.').is_some_and(|(_, rest)| {
+                stem == rest || stem.starts_with(&format!("{rest}.")) || rest.starts_with(&format!("{stem}."))
+            })
+        })
+    }
+
     fn vendor_installed(&self, stem: &str) -> bool {
         let parts: Vec<&str> = stem.split('.').collect();
         parts.len() >= 2 && self.vendors.contains(&format!("{}.{}", parts[0], parts[1]))
@@ -219,6 +228,15 @@ pub fn find_orphans(env: &Env, mut progress: impl FnMut(&str)) -> OrphanReport {
                 } else {
                     push(key, title, Confidence::High, "no installed app uses this identifier".into());
                 }
+            } else if stem.len() < stem0.len() && stem.contains('.') && !stem.contains(' ') {
+                // `group.vendor.app` (no TLD). Group ids often differ from bundle ids, so these are
+                // weak evidence: never pre-selected.
+                let l = stem.to_lowercase();
+                if inst.owns_tldless(&l) || inst.owns_id(&l) {
+                    continue;
+                }
+                let (key, title) = group_key(stem);
+                push(key, title, Confidence::Low, "app group no installed app seems to use".into());
             } else if dir.kind.name_based() {
                 let norm = normalize(stem);
                 if norm.chars().count() < 3 || deny.contains(norm.as_str()) || inst.owns_name(&norm) {
@@ -281,6 +299,11 @@ mod tests {
         touch(&lib.join("Group Containers/ABCDE12345.com.gone.app/x"));
         touch(&lib.join("Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.gone.app.sfl4"));
         touch(&lib.join("Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.acme.alive.sfl4"));
+        // crash reports are never orphan candidates (names are junk like Foo-2026-01-01)
+        touch(&lib.join("Logs/DiagnosticReports/Gone-2026-01-01-120000.ips"));
+        // TLD-less app groups: owned by Alive -> hidden; unknown -> low
+        touch(&lib.join("Group Containers/group.acme.alive/x"));
+        touch(&lib.join("Group Containers/group.oldvendor.thing/x"));
         // vendor still installed -> low confidence
         touch(&lib.join("Preferences/com.google.keystone.plist"));
         // name based -> low confidence
@@ -312,7 +335,8 @@ mod tests {
         assert!(keys.contains(&("com.dead.agent", Confidence::High, 1)), "{keys:?}");
         assert!(keys.contains(&("com.google.keystone", Confidence::Low, 1)), "{keys:?}");
         assert!(keys.contains(&("oldeditor", Confidence::Low, 1)), "{keys:?}");
-        assert_eq!(r.groups.len(), 4, "{keys:?}");
+        assert!(keys.contains(&("oldvendor.thing", Confidence::Low, 1)), "{keys:?}");
+        assert_eq!(r.groups.len(), 5, "{keys:?}");
         assert_eq!(r.groups[0].confidence, Confidence::High);
     }
 

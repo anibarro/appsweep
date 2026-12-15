@@ -54,6 +54,10 @@ pub struct Identity {
     pub app_path: Option<PathBuf>,
     /// Identifiers of *other* installed apps, to avoid claiming their files.
     pub other_ids: Vec<String>,
+    /// Executable names, lowercase ("resolve"), for crash reports named `Resolve_<UUID>.plist`.
+    pub executables: Vec<String>,
+    /// Executable names of other installed apps ("electron" is shared by many).
+    pub other_executables: Vec<String>,
 }
 
 const KNOWN_TAILS: &[&str] = &[
@@ -138,6 +142,18 @@ impl Identity {
             .filter(|o| !ids.contains(o))
             .collect();
 
+        let executables: Vec<String> = app
+            .executable
+            .iter()
+            .map(|e| e.to_lowercase())
+            .filter(|e| e.chars().count() >= 3)
+            .collect();
+        let other_executables = all
+            .iter()
+            .filter(|a| a.path != app.path)
+            .filter_map(|a| a.executable.as_ref().map(|e| e.to_lowercase()))
+            .collect();
+
         Identity {
             display: app.name.clone(),
             ids,
@@ -145,6 +161,8 @@ impl Identity {
             deep_names,
             app_path: Some(app.path.clone()),
             other_ids,
+            executables,
+            other_executables,
         }
     }
 
@@ -214,6 +232,20 @@ pub fn match_entry(entry: &str, kind: Kind, who: &Identity) -> Option<(Confidenc
         }
     }
 
+    // `group.coconut-flavour.coconutBattery` for bundle id `com.coconut-flavour.coconutBattery`:
+    // app-group ids often drop the TLD.
+    let unprefixed = strip_container_prefix(entry);
+    if unprefixed.len() < entry.len() {
+        let u = strip_tails(unprefixed).to_lowercase();
+        for id in &who.ids {
+            if let Some((_, no_tld)) = id.split_once('.') {
+                if no_tld.contains('.') && (u == no_tld || u.starts_with(&format!("{no_tld}."))) {
+                    return Some((Confidence::Medium, format!("app group of {id}")));
+                }
+            }
+        }
+    }
+
     if kind.name_based() && !who.names.is_empty() {
         let stem = strip_tails(entry).trim_start_matches('.');
         let n = normalize(stem);
@@ -230,6 +262,40 @@ pub fn match_entry(entry: &str, kind: Kind, who: &Identity) -> Option<(Confidenc
         }
     }
     None
+}
+
+/// For `/Applications/DaVinci Resolve/DaVinci Resolve.app`, return `/Applications/DaVinci Resolve`
+/// when that folder is the app's own: named like the app, or holding only apps from the same vendor.
+pub fn app_folder(env: &Env, app: &Path, who: &Identity) -> Option<PathBuf> {
+    let parent = app.parent()?;
+    let roots = [env.root.join("Applications"), env.home.join("Applications")];
+    if !roots.iter().any(|r| parent.parent() == Some(r.as_path())) {
+        return None;
+    }
+    let pname = normalize(&parent.file_name()?.to_string_lossy());
+    if pname == "utilities" {
+        return None;
+    }
+    if who.names.contains(&pname) {
+        return Some(parent.to_path_buf());
+    }
+    let vendor = |id: &str| {
+        let p: Vec<&str> = id.split('.').collect();
+        (p.len() >= 3).then(|| format!("{}.{}", p[0], p[1]).to_lowercase())
+    };
+    let mine = vendor(who.ids.first()?)?;
+    let mut n = 0;
+    for e in fs::read_dir(parent).ok()?.flatten() {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x == "app") {
+            let id = crate::apps::read_app(&p, false)?.bundle_id?;
+            if vendor(&id)? != mine {
+                return None;
+            }
+            n += 1;
+        }
+    }
+    (n > 0).then(|| parent.to_path_buf())
 }
 
 /// Does this launchd plist run something inside the app bundle?
@@ -254,7 +320,9 @@ pub fn find_leftovers(env: &Env, who: &Identity) -> Vec<Leftover> {
     let mk = |path: PathBuf, kind, confidence, reason: String| Leftover { path, kind, confidence, size: 0, reason };
 
     if let Some(app) = &who.app_path {
-        if app.exists() {
+        if let Some(folder) = app_folder(env, app, who) {
+            found.push(mk(folder, Kind::Application, Confidence::High, "the application's folder in Applications".into()));
+        } else if app.exists() {
             found.push(mk(app.clone(), Kind::Application, Confidence::High, "the application".into()));
         }
     }
@@ -267,6 +335,16 @@ pub fn find_leftovers(env: &Env, who: &Identity) -> Vec<Leftover> {
                 continue;
             }
             let path = e.path();
+            if dir.exec_prefix {
+                let lower = name.to_lowercase();
+                if let Some(x) = who.executables.iter().find(|x| {
+                    !who.other_executables.contains(x)
+                        && ["_", "-", "."].iter().any(|sep| lower.starts_with(&format!("{x}{sep}")))
+                }) {
+                    found.push(mk(path, dir.kind, Confidence::Medium, format!("crash report of {x}")));
+                }
+                continue;
+            }
             if let Some((c, why)) = match_entry(&name, dir.kind, who) {
                 found.push(mk(path, dir.kind, c, why));
                 continue;
@@ -288,7 +366,10 @@ pub fn find_leftovers(env: &Env, who: &Identity) -> Vec<Leftover> {
                     for ie in inner.flatten() {
                         let n = normalize(&ie.file_name().to_string_lossy());
                         if who.deep_names.contains(&n) {
-                            found.push(mk(ie.path(), dir.kind, Confidence::Low, format!("inside “{name}”")));
+                            // Exact app name inside a vendor folder is a strong hint; a bundle-id
+                            // fragment ("Chrome") is weaker.
+                            let c = if who.names.contains(&n) { Confidence::Medium } else { Confidence::Low };
+                            found.push(mk(ie.path(), dir.kind, c, format!("inside “{name}”")));
                         }
                     }
                 }
@@ -369,6 +450,11 @@ mod tests {
         touch(&env.sys_lib().join("LaunchDaemons/com.acme.foo.helper.plist"));
         touch(&env.sys_lib().join("PrivilegedHelperTools/com.acme.foo.helper"));
         touch(&env.home.join(".foo/config"));
+        touch(&lib.join("Application Support/CrashReporter/Foo_8F2013F7-9324.plist"));
+        touch(&lib.join("Logs/DiagnosticReports/Foo-2026-01-01-120000.ips"));
+        touch(&lib.join("Logs/DiagnosticReports/Foobar-2026-01-01-120000.ips"));
+        touch(&lib.join("Group Containers/group.acme.foo/x"));
+        touch(&lib.join("Application Scripts/group.acme.foo/x"));
         touch(&lib.join("Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.acme.foo.sfl4"));
         // must NOT be claimed:
         touch(&lib.join("Preferences/com.acme.foo.pro.plist"));
@@ -410,13 +496,51 @@ mod tests {
             "Library/PrivilegedHelperTools/com.acme.foo.helper",
             "Users/tester/Library/LaunchAgents/updater.plist",
             "Users/tester/.foo",
+            "Users/tester/Library/Application Support/CrashReporter/Foo_8F2013F7-9324.plist",
+            "Users/tester/Library/Logs/DiagnosticReports/Foo-2026-01-01-120000.ips",
+            "Users/tester/Library/Group Containers/group.acme.foo",
+            "Users/tester/Library/Application Scripts/group.acme.foo",
             "Users/tester/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/com.acme.foo.sfl4",
         ] {
             assert!(rel.iter().any(|r| r == expect), "missing {expect}\nfound: {rel:#?}");
         }
-        assert_eq!(rel.len(), 14, "extra matches: {rel:#?}");
+        assert_eq!(rel.len(), 18, "extra matches: {rel:#?}");
         assert!(found.iter().all(|l| l.size > 0));
         let dot = found.iter().find(|l| l.kind == Kind::Dotfile).unwrap();
         assert!(!dot.default_selected());
+        let vendor = found.iter().find(|l| l.path.ends_with("Google/Foo")).unwrap();
+        assert_eq!(vendor.confidence, Confidence::Medium, "exact app name inside a vendor folder");
+    }
+
+    #[test]
+    fn whole_vendor_folder_in_applications() {
+        let t = tempfile::tempdir().unwrap();
+        let env = Env::fake(t.path());
+        let apps_dir = t.path().join("Applications");
+        // Folder named like the app.
+        let dv = apps_dir.join("DaVinci Resolve");
+        fs::create_dir_all(&dv).unwrap();
+        make_app(&dv, "DaVinci Resolve", "com.blackmagic-design.DaVinciResolve");
+        make_app(&dv, "Uninstall Resolve", "com.blackmagic-design.UninstallResolve");
+        // Folder with an app from another vendor: only the .app may go.
+        let mixed = apps_dir.join("Tools");
+        fs::create_dir_all(&mixed).unwrap();
+        make_app(&mixed, "Bar", "com.acme.bar");
+        make_app(&mixed, "Other", "com.other.thing");
+        // Utilities is never claimed.
+        let util = apps_dir.join("Utilities");
+        fs::create_dir_all(&util).unwrap();
+        make_app(&util, "Baz", "com.acme.baz");
+
+        let apps = scan_apps(&env, false);
+        let first = |name: &str| {
+            let a = apps.iter().find(|a| a.name == name).unwrap();
+            find_leftovers(&env, &Identity::from_app(a, &apps))[0].path.clone()
+        };
+        assert_eq!(first("DaVinci Resolve"), dv);
+        assert_eq!(first("Bar"), mixed.join("Bar.app"));
+        assert_eq!(first("Baz"), util.join("Baz.app"));
+        assert!(crate::remove::check_removable(&env, &dv).is_ok());
+        assert!(crate::remove::check_removable(&env, &util).is_err());
     }
 }
