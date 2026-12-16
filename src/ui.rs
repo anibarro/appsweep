@@ -40,6 +40,7 @@ struct Pending {
 }
 
 pub struct SweepApp {
+    logo: egui::TextureHandle,
     env: Env,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -75,7 +76,13 @@ impl SweepApp {
         cc.egui_ctx.set_theme(egui::ThemePreference::System);
         theme::install(&cc.egui_ctx);
         let (tx, rx) = channel();
+        let logo = cc.egui_ctx.load_texture(
+            "logo",
+            egui::ColorImage::from_rgba_unmultiplied([64, 64], include_bytes!("../assets/icon/icon-64.rgba")),
+            egui::TextureOptions::LINEAR,
+        );
         let mut s = SweepApp {
+            logo,
             env: Env::system(),
             tx,
             rx,
@@ -291,9 +298,7 @@ impl SweepApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     // Brand mark.
-                    let (r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
-                    ui.painter().rect_filled(r, CornerRadius::same(7), p.accent);
-                    theme::draw(ui.painter(), r.shrink(5.0), Icon::Sparkle, Color32::WHITE);
+                    ui.add(egui::Image::new(&self.logo).fit_to_exact_size(vec2(30.0, 30.0)));
                     ui.label(theme::strong("AppSweep", 15.0));
                     let full = ui.max_rect().width();
                     let used = full - ui.available_width();

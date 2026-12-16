@@ -1,10 +1,19 @@
-# AppSweep
+<p align="center">
+  <img src="assets/icon/icon-1024.png" width="128" alt="AppSweep icon">
+</p>
 
-An AppCleaner-style uninstaller for macOS, written in Rust (egui). Two jobs:
+<h1 align="center">AppSweep</h1>
 
-![AppSweep](docs/screenshots/2-app-dark.png)
+<p align="center">
+  An AppCleaner-style uninstaller and cleaner for macOS, written in Rust.<br>
+  <a href="https://github.com/anibarro/appsweep/releases/latest"><b>Download the latest .dmg</b></a>
+</p>
 
-**Download:** the latest `.dmg` is on the [Releases page](https://github.com/anibarro/appsweep/releases/latest).
+<p align="center">
+  <img src="docs/screenshots/appsweep.png" alt="AppSweep showing Visual Studio Code and the six places its files live">
+</p>
+
+It does three jobs:
 
 1. **Uninstall an app + everything it left behind.** Pick an app from the list, drop an `.app` on the
    window, or use *Open…*. AppSweep reads its `Info.plist` (bundle id, helpers, login items, privileged
