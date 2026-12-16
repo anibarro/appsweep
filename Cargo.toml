@@ -1,6 +1,6 @@
 [package]
 name = "appsweep"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 description = "An AppCleaner-style uninstaller for macOS: removes apps, their leftovers, and finds orphaned leftovers from apps already deleted."
 license = "MIT"

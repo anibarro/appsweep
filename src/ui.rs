@@ -40,6 +40,8 @@ struct Pending {
 }
 
 pub struct SweepApp {
+    /// Checked when a scan finishes: whether AppSweep has Full Disk Access.
+    fda: Option<bool>,
     logo: egui::TextureHandle,
     env: Env,
     tx: Sender<Msg>,
@@ -82,6 +84,7 @@ impl SweepApp {
             egui::TextureOptions::LINEAR,
         );
         let mut s = SweepApp {
+            fda: None,
             logo,
             env: Env::system(),
             tx,
@@ -160,6 +163,7 @@ impl SweepApp {
                 }
                 Msg::Progress(s) => self.status = s,
                 Msg::Orphans(mut rep) => {
+                    self.fda = self.env.full_disk_access();
                     for g in &rep.groups {
                         for i in &g.items {
                             if i.default_selected() {
@@ -208,6 +212,7 @@ impl SweepApp {
                     self.scanning = false;
                 }
                 Msg::Junk(rep) => {
+                    self.fda = self.env.full_disk_access();
                     for (_, items) in &rep.groups {
                         for i in items {
                             if i.default_selected() {
@@ -739,7 +744,7 @@ impl SweepApp {
                     return;
                 };
                 if !rep.unreadable.is_empty() {
-                    fda_banner(ui, &p, &rep.unreadable, &self.env.home);
+                    fda_banner(ui, &p, &rep.unreadable, &self.env.home, self.fda == Some(true));
                     ui.add_space(10.0);
                 }
                 if groups.is_empty() {
@@ -875,7 +880,7 @@ impl SweepApp {
                     return;
                 };
                 if !rep.unreadable.is_empty() {
-                    fda_banner(ui, &p, &rep.unreadable, &self.env.home);
+                    fda_banner(ui, &p, &rep.unreadable, &self.env.home, self.fda == Some(true));
                     ui.add_space(10.0);
                 }
                 if groups.is_empty() {
@@ -1152,32 +1157,46 @@ fn safety_tip(s: Safety) -> &'static str {
     }
 }
 
-fn fda_banner(ui: &mut egui::Ui, p: &theme::Palette, dirs: &[PathBuf], home: &Path) {
+fn fda_banner(ui: &mut egui::Ui, p: &theme::Palette, dirs: &[PathBuf], home: &Path, has_access: bool) {
     let n = dirs.len();
+    let what = if n == 1 { "1 folder".to_string() } else { format!("{n} folders") };
+    // With Full Disk Access granted, what is still refused is locked by macOS itself:
+    // a quiet note, not a warning that asks for something already given.
+    let (fill, stroke, icon, tint) = if has_access {
+        (p.weak.gamma_multiply(0.08), p.border, Icon::Info, p.weak)
+    } else {
+        (p.amber.gamma_multiply(0.12), p.amber.gamma_multiply(0.5), Icon::Warn, p.amber)
+    };
     egui::Frame::new()
-        .fill(p.amber.gamma_multiply(0.12))
-        .stroke(Stroke::new(1.0, p.amber.gamma_multiply(0.5)))
+        .fill(fill)
+        .stroke(Stroke::new(1.0, stroke))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                theme::icon_tile(ui, 22.0, Icon::Warn, p.amber);
-                let what = if n == 1 { "1 folder could not be read".to_string() } else { format!("{n} folders could not be read") };
-                ui.label(format!("{what}. Grant Full Disk Access for a complete scan."));
-                if ui.link("Open settings").clicked() {
-                    let _ = std::process::Command::new("open")
-                        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
-                        .spawn();
+                theme::icon_tile(ui, 22.0, icon, tint);
+                if has_access {
+                    ui.label(format!("{what} protected by macOS were skipped. No other app can read them, even with Full Disk Access."));
+                } else {
+                    ui.label(format!("{what} could not be read. Grant Full Disk Access for a complete scan."));
+                    if ui.link("Open settings").clicked() {
+                        let _ = std::process::Command::new("open")
+                            .arg("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles")
+                            .spawn();
+                    }
                 }
             });
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(
-                    "Already granted? macOS drops the permission when AppSweep is updated, even though the switch stays on. \
-                     Select AppSweep in the list, remove it with \u{2212}, add it again with +, then restart AppSweep.",
-                )
-                .color(p.weak),
-            );
+            if !has_access {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "On macOS 27.3 and later, choosing only some protected folders is not enough: in Full Disk Access, \
+                         turn AppSweep on, choose Bypass System Protections, confirm and enter your password, then restart AppSweep. \
+                         Each AppSweep update needs this again, because the app is not signed by a registered Apple developer.",
+                    )
+                    .color(p.weak),
+                );
+            }
             egui::CollapsingHeader::new(egui::RichText::new("Show folders").color(p.weak))
                 .id_salt("fda_dirs")
                 .show(ui, |ui| {

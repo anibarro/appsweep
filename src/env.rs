@@ -83,6 +83,30 @@ pub struct SearchDir {
 }
 
 impl Env {
+    /// Whether this process holds full "Full Disk Access".
+    ///
+    /// macOS 27 moved the user's TCC.db out of reach and lets every app open the system one, so
+    /// neither tells anything any more. Instead, open folders that macOS guards for Full Disk
+    /// Access only. Since macOS 27.3 a user may grant just some protected folders, so every
+    /// probe that exists has to open. `None`: none of them exist (not macOS, or a bare account).
+    pub fn full_disk_access(&self) -> Option<bool> {
+        let probes = [
+            self.home.join("Library/Safari"),
+            self.home.join("Library/Containers/com.apple.Safari"),
+            self.home.join("Library/Mail"),
+            self.home.join("Library/Messages"),
+        ];
+        let mut seen = false;
+        for p in probes {
+            match std::fs::read_dir(&p) {
+                Ok(_) => seen = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Some(false),
+            }
+        }
+        seen.then_some(true)
+    }
+
     /// The real machine.
     pub fn system() -> Self {
         // Developer aid: point the whole app at a fake filesystem tree.
@@ -205,5 +229,19 @@ impl Env {
         v.push(self.root.join("Applications"));
         v.push(self.home.join("Applications"));
         v
+    }
+}
+
+#[cfg(test)]
+mod fda_tests {
+    use super::*;
+
+    #[test]
+    fn full_disk_access_probe() {
+        let t = tempfile::tempdir().unwrap();
+        let env = Env::fake(t.path());
+        assert_eq!(env.full_disk_access(), None);
+        std::fs::create_dir_all(env.home.join("Library/Mail")).unwrap();
+        assert_eq!(env.full_disk_access(), Some(true));
     }
 }

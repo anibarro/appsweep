@@ -56,9 +56,16 @@ cargo run --release         # on a Mac
 Add `packaging/AppIcon.icns` before bundling for a custom icon. For other Macs to open a downloaded copy
 without a Gatekeeper warning, sign with a Developer ID (`CODESIGN_IDENTITY=...`) and notarise.
 
-**Full Disk Access:** macOS hides `~/Library/Containers` etc. from apps without it. Grant it in
-System Settings → Privacy & Security → Full Disk Access for a complete scan (AppSweep tells you when
-folders were unreadable).
+**Full Disk Access:** macOS hides protected folders (Mail, Safari, other developers' app containers
+and app-group containers since macOS 27) from apps without it. Grant it in System Settings →
+Privacy & Security → Full Disk Access for a complete scan. On macOS 27.3 and later, turning it on
+may offer to allow only specific protected folders; for a complete scan choose **Bypass System
+Protections**, confirm, and enter your password. Because AppSweep is ad-hoc signed, each update
+needs the permission granted again. AppSweep tells you when folders were unreadable and lists them.
+
+Some folders stay closed even with Full Disk Access: since macOS 27 the data of Chrome, Firefox,
+Brave, Edge, Discord and a few crypto wallets under `~/Library/Application Support` can only be
+opened by those apps themselves.
 
 The UI uses the [Inter](https://rsms.me/inter/) typeface (SIL Open Font License, see `assets/fonts/Inter-LICENSE.txt`).
 
