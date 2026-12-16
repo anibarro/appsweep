@@ -48,6 +48,11 @@ pub fn is_protected(entry_stem: &str) -> bool {
         || l.starts_with("systemgroup.")
         || l.starts_with("group.com.apple.")
         || l.starts_with(".globalpreferences")
+        // Parts of macOS that do not use Apple's prefix.
+        || l.starts_with("org.cups.")
+        || l.starts_with("org.openssh.")
+        || l.starts_with("org.ntp.")
+        || l.starts_with("org.postfix.")
 }
 
 /// Folder names (normalised) that belong to macOS or to common tooling and must not be
@@ -342,6 +347,9 @@ mod tests {
 
     #[test]
     fn protects_apple() {
+        assert!(is_protected("org.cups.printers"));
+        assert!(is_protected("org.cups.PrintingPrefs"));
+        assert!(!is_protected("org.cupsfoo.app"));
         assert!(is_protected("com.apple.dock"));
         assert!(is_protected("group.com.apple.notes"));
         assert!(!is_protected("com.applesauce.thing"));

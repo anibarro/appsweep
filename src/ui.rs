@@ -739,7 +739,7 @@ impl SweepApp {
                     return;
                 };
                 if !rep.unreadable.is_empty() {
-                    fda_banner(ui, &p, rep.unreadable.len());
+                    fda_banner(ui, &p, &rep.unreadable, &self.env.home);
                     ui.add_space(10.0);
                 }
                 if groups.is_empty() {
@@ -875,7 +875,7 @@ impl SweepApp {
                     return;
                 };
                 if !rep.unreadable.is_empty() {
-                    fda_banner(ui, &p, rep.unreadable.len());
+                    fda_banner(ui, &p, &rep.unreadable, &self.env.home);
                     ui.add_space(10.0);
                 }
                 if groups.is_empty() {
@@ -1152,7 +1152,8 @@ fn safety_tip(s: Safety) -> &'static str {
     }
 }
 
-fn fda_banner(ui: &mut egui::Ui, p: &theme::Palette, n: usize) {
+fn fda_banner(ui: &mut egui::Ui, p: &theme::Palette, dirs: &[PathBuf], home: &Path) {
+    let n = dirs.len();
     egui::Frame::new()
         .fill(p.amber.gamma_multiply(0.12))
         .stroke(Stroke::new(1.0, p.amber.gamma_multiply(0.5)))
@@ -1161,13 +1162,33 @@ fn fda_banner(ui: &mut egui::Ui, p: &theme::Palette, n: usize) {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 theme::icon_tile(ui, 22.0, Icon::Warn, p.amber);
-                ui.label(format!("{n} folder(s) could not be read. Grant Full Disk Access for a complete scan."));
+                let what = if n == 1 { "1 folder could not be read".to_string() } else { format!("{n} folders could not be read") };
+                ui.label(format!("{what}. Grant Full Disk Access for a complete scan."));
                 if ui.link("Open settings").clicked() {
                     let _ = std::process::Command::new("open")
                         .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
                         .spawn();
                 }
             });
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(
+                    "Already granted? macOS drops the permission when AppSweep is updated, even though the switch stays on. \
+                     Select AppSweep in the list, remove it with \u{2212}, add it again with +, then restart AppSweep.",
+                )
+                .color(p.weak),
+            );
+            egui::CollapsingHeader::new(egui::RichText::new("Show folders").color(p.weak))
+                .id_salt("fda_dirs")
+                .show(ui, |ui| {
+                    for d in dirs {
+                        let shown = match d.strip_prefix(home) {
+                            Ok(rest) => format!("~/{}", rest.display()),
+                            Err(_) => d.display().to_string(),
+                        };
+                        ui.label(egui::RichText::new(shown).monospace().color(p.weak));
+                    }
+                });
         });
 }
 
